@@ -1,0 +1,10 @@
+// 一键烧录脚本 (供 make download_jlink 使用)
+// 目标: 板载 J-Link ARM-OB + STM32F407IG, 通过 SWD 下载
+device STM32F407IG
+si SWD
+speed 4000
+connect
+loadfile build/ENGINEER.hex
+r
+g
+q

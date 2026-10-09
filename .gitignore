@@ -1,0 +1,14 @@
+# 构建产物
+build/
+
+# Claude Code 本地设置
+.claude/settings.local.json
+
+# 实现流程的临时工作区(草稿)
+.superpowers/
+
+# 数据采集输出(Task 6 生成的 CSV)
+gravity_data/
+
+# J-Link 用户本地调试配置
+*.jdebug.user
