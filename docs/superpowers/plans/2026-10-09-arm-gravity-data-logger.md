@@ -14,7 +14,13 @@
 
 - **CSV 必须恰好 13 列**，顺序为 `timestamp_us,pose_id,q2_actual,q3_actual,dq2_actual,dq3_actual,tau2_fb,tau3_fb,q2_des,q3_des,dq2_des,dq3_des,stable`，行尾 `\r\n`。
 - 环形缓冲：`LOGGER_RING_SLOTS = 8`，`LOGGER_LINE_SIZE = 160`，可用 7 槽。
-- 采样周期 **10 ms（100 Hz）**；任务优先级 **`osPriorityLow`**；任务栈 **1024 字节**。
+- 采样周期 **10 ms（100 Hz）**；任务优先级 **`osPriorityLow`**；任务栈 **512 字（= 2048 字节）**。
+  **`osThreadDef` 的最后一个参数单位是「字」，不是字节** —— 它被原样传给 `xTaskCreate` 的
+  `usStackDepth`（`task.h:275` 明确写 "number of variables - not the number of bytes"），
+  `cmsis_os.c` 中间**没有**除以 `sizeof(StackType_t)`。所以写 `1024` 实际分配的是 **4096 字节**。
+  详见 Task 4 Step 4/7。
+- 因此同时把 `configTOTAL_HEAP_SIZE` 由 **15360** 提到 **20480**（`Core/Inc/FreeRTOSConfig.h:67`）。
+  15360 的堆装不下新任务：现有 5 个任务的栈就是 11264 字节，加上 TCB 与 6 条消息总线后余量很小。
 - **绝不阻塞电机控制循环。** 采集模块内**不得出现 `__disable_irq()`**（会扰动 1 kHz 控制时序）。缓冲区满或 USB 忙时只允许丢弃 + 计数。
 - `stable` 恒为 `0`；`pose_id` 提供 setter 但第一阶段无调用方，恒为 `0`。
 - 只修改 `Src/`、`Core/Inc/`、`bsp/`、`modules/`、`application/`、`Makefile`、`tools/`。
@@ -45,6 +51,19 @@
 - **`.o` 的符号表则不受内联影响**：全局符号仍然在（`-flto` 下 `.o` 存的是 GIMPLE，但符号表完整）。实测：`arm-none-eabi-nm build/rsmotor.o` → 41 个符号含 `T RSMotorSMCInit`。**要证明某函数写出来了，就查它所在的 `.o`。**
 - **不要靠 `grep` ELF 里的字符串常量来验证。** `Makefile:223` 定义了 `-DDISABLE_LOG_SYSTEM`，所有 `LOGINFO`/`LOGERROR` 的格式串都被编译掉了。实测：`grep -ac "USB init success" build/ENGINEER.elf` → **`0`**。
 - 裸 `nm` **不可用**（PATH 里只有 `arm-none-eabi-nm`），必须写全名。
+- **日志系统在整个工程里是关掉的，不要把任何验证建立在 `LOGINFO`/`LOGERROR` 的输出上。**
+  `Makefile:223` 在 `C_DEFS` 里定义了 `-DDISABLE_LOG_SYSTEM`（作用于所有 C 文件），于是
+  `bsp/log/bsp_log.h:40-43` 把 `LOGINFO`/`LOGWARNING`/`LOGERROR` 全部宏展开成**空**。
+  后果有两个，都要记住：
+  1. 现有四条 `[freeRTOS] xxx Task is being DELAY!`（`application/robot_task.h:73/90/109/126`）
+     **不在固件里**，运行时永远不会打印 —— 实测 `grep -ac "MOTOR Task is being DELAY" build/ENGINEER.elf` → `0`。
+  2. 宏展开成空后，**括号里的参数根本不会求值**。所以 `LOGINFO("... %u", f())` 里的 `f()` 不会被调用，
+     编译也不会因 `f` 未声明而报错。写代码时不要指望这类表达式有副作用。
+  - 台架上要看这些信息，只有两条路：**(a)** 用调试器（J-Link）直接读变量；
+    **(b)** 临时用**不带** `-DDISABLE_LOG_SYSTEM` 的**台架专用**构建（RTT 走 J-Link，与 USB CDC 数据流互不干扰）。
+    注意 (b) 会改变被测固件的时序与体积，只能当**辅助**证据，不能当成验收依据。
+  - 另注：`LOGERROR("... dt = [%f]", &motor_dt)` 传的是**指针**，而 `%f` 要的是 `double` —— 这是既有写法，
+    且因为日志被关掉而不生效。**本计划不改它**（超出范围），但如果谁打开了 (b)，看到乱码的 dt 是这个原因。
 
 Python 侧有真实的测试（Python 3.13 可用，`unittest` 是标准库）。
 
@@ -685,6 +704,7 @@ Expected: 8 个 `T` 符号 —— `DataLogger_Init`、`DataLogger_SetEnable`、`
 - Modify: `application/gimbal/gimbal.h`
 - Modify: `application/gimbal/gimbal.c`
 - Modify: `application/robot_task.h`
+- Modify: `Core/Inc/FreeRTOSConfig.h:67`（`configTOTAL_HEAP_SIZE` 15360 → 20480）
 
 **Interfaces:**
 - Consumes: `DataLoggerSample`、`DataLogger_Push`、`DataLogger_Drain`、`DataLogger_GetPoseId`、`DataLogger_Init`（Task 3）；`USBIsReady`（Task 1）；`arm_4310_test->measure.{angle,speed,torque}`、`arm_4310_test->smc.{angle_ref,speed_ref}`（J2，达妙 DM4310）；`arm_04_test` 的同名字段（J3，灵足 RS04）
@@ -770,9 +790,22 @@ void GimbalDataLogTask(void)
 #include "bsp_usb.h"
 ```
 
-- [ ] **Step 4: 在 `application/robot_task.h` 注册任务**
+- [ ] **Step 4: 抬高堆，再在 `application/robot_task.h` 注册任务**
 
-在 include 块中，`#include "dmmotor.h"` 之后加入：
+**先改 `Core/Inc/FreeRTOSConfig.h:67`：**
+
+```c
+#define configTOTAL_HEAP_SIZE                    ((size_t)20480)
+```
+
+（原值 `((size_t)15360)`。）
+
+为什么非改不可：FreeRTOS 的任务栈是从这个堆里 `pvPortMalloc` 出来的，而现有 5 个任务的栈
+就已经占掉 11264 字节 —— 见 Step 7 的账。15360 的堆再塞一个任务，`xTaskCreate` 会失败，
+而**失败是静默的**：`osThreadCreate` 返回 `NULL`，任务根本不会启动，既不报错也不崩，
+表现就是"电脑上一行数据都收不到"。RAM 现在只用了 26%（34240 B / 128 KB），加 5 KB 完全付得起。
+
+**再在 `application/robot_task.h` 的 include 块中，`#include "dmmotor.h"` 之后加入：**
 
 ```c
 #include "gimbal.h"
@@ -795,8 +828,12 @@ void StartDATALOGTASK(void const *argument);
 
 ```c
     /* 采集任务: 优先级最低, 低于 Normal 的 motortask/robottask, 不可能拖慢控制.
-     * 栈 1024(不是 motortask 的 512): 那里是偶发 %f 日志, 这里每个周期要格式化 10 个浮点 */
-    osThreadDef(datalogtask, StartDATALOGTASK, osPriorityLow, 0, 1024);
+     *
+     * ! 最后一个参数的单位是"字"(4 字节), 不是字节 —— 它原样进 xTaskCreate 的 usStackDepth
+     *   (task.h:275). 所以 512 字 = 2048 字节. 写 1024 会是 4096 字节, 直接撑爆堆.
+     *   给到 2KB 是因为每周期要格式化 10 个浮点, newlib 的浮点 printf 栈开销不小;
+     *   且本工程没开 configCHECK_FOR_STACK_OVERFLOW, 栈溢出不会报错, 只会静默踩内存. */
+    osThreadDef(datalogtask, StartDATALOGTASK, osPriorityLow, 0, 512);
     dataLogTaskHandle = osThreadCreate(osThread(datalogtask), NULL);
 ```
 
@@ -855,11 +892,45 @@ Expected:
 
 若 `StartDATALOGTASK` 或 `GimbalDataLogTask` 在 ELF 里缺失，说明**调用链没接上**（最常见的是 `osThreadCreate` 没注册，或函数体被 `#if 0` 之类包住了）—— 这是真正的失败信号。
 
-- [ ] **Step 7: 确认任务栈占用没有超堆**
+- [ ] **Step 7: 核堆的账（静态算法 + 一条可执行的检查）**
 
-从 `StartDATALOGTASK` 打印的 `free heap` 看数值。15 KB 堆里现有 5 个任务栈共 2816 B + TCB + 消息中心队列，新增 1024 B + TCB ≈ 1124 B。预期 `free heap` 明显大于 0。
+**注意：这一步不能靠"看 `free heap` 打印"** —— `LOGINFO` 被 `-DDISABLE_LOG_SYSTEM` 编译掉了，
+任何日志都不会输出（见「验证手段的限制」）。改用静态算法 + map 检查。
 
-若接近 0 或为负，把 `osThreadDef` 的 1024 降到 512，重新构建，并在 Task 6 台架时确认 `%f` 格式化没有把栈压穿（表现为数值乱码或 HardFault）。**优先保住栈，不要动 `LOGGER_LINE_SIZE`。**
+`osThreadDef` 的栈参数单位是**字**，每个字 4 字节。现有 5 个任务的账：
+
+| 任务 | `osThreadDef` 实参 | 字节 |
+|---|---|---|
+| defaultTask | 128 | 512 |
+| motortask | 512 | 2048 |
+| daemontask | 128 | 512 |
+| robottask | 1024 | 4096 |
+| uitask | 1024 | 4096 |
+| **合计** | **2816 字** | **11264 B** |
+
+加上 5 个 TCB（各约 100 B）与 6 条消息总线（chassis/gimbal/shoot 各 cmd+feed），
+**15360 B 的堆装下这一套之后已所剩无几** —— 这就是必须把堆抬到 20480 的原因。
+
+改完之后堆的账变成：20480 − 11264（旧栈）− ~500（旧 TCB）− ~1.5K（总线）− 2048（新栈）
+− ~100（新 TCB）≈ **5 KB 余量**。可接受。
+
+**可执行的检查（LTO 免疫，因为它量的是 `.bss` 尺寸）：**
+
+```bash
+export PATH="/d/msys2/ucrt64/bin:$PATH" && make -j8
+grep -n "ucHeap" build/ENGINEER.map
+```
+
+Expected: `.bss.ucHeap ... 0x5000`（20480 = 0x5000）。若是 `0x3c00`（15360），说明
+`configTOTAL_HEAP_SIZE` 没改到，或改完没有重新链接。
+
+**运行时怎么确认没爆堆：** 堆的剩余量只能用调试器（J-Link）读 `xPortGetFreeHeapSize()`
+或看 `dataLogTaskHandle` 是否为 `NULL`。**但这在 Task 6 有更省事的替代** —— 如果堆不够，
+`xTaskCreate` 会失败，`osThreadCreate` 返回 `NULL`，任务压根不启动，**表现是"一行数据都收不到"**。
+所以"Task 6 能收到 13 列数据"本身就证明了堆够用。反过来说，**若 Task 6 收不到任何数据，
+第一嫌疑就是这里**（而不是 USB 或接线），第二嫌疑才是 Step 6 的调用链。
+
+**不要**为了让栈更大去动 `LOGGER_LINE_SIZE`。
 
 - [ ] **Step 8: Checkpoint**
 
@@ -1181,7 +1252,9 @@ Expected:
 
 Expected:
 - 固件不死机，电机控制不受影响。
-- 累积的 `dropped` 在增长（队满后丢弃）。若 Task 4 Step 7 已确认堆余量，这里可以临时加一行 `DataLogger_GetStats` 的 `LOGINFO` 打印来观察；否则以「不死机 + 控制正常」为准。
+- 累积的 `dropped` 在增长（队满后丢弃）。**这不能靠打印看** —— `LOGINFO` 被
+  `-DDISABLE_LOG_SYSTEM` 编译掉了，什么都不会输出（见「验证手段的限制」）。要看就用调试器
+  （J-Link）读 `DataLogger_GetStats` 的计数；否则以下一条「不死机 + 控制正常」为准。
 - 脚本开始运行后能立刻收到数据，速率正常。
 
 - [ ] **Step 5: 运行中拔线（安全测试 2，本计划最重要的一条）**
@@ -1195,11 +1268,22 @@ Expected:
 
 - [ ] **Step 6: 检查电机控制任务没有被拖慢**
 
-观察串口日志是否出现 `[freeRTOS] MOTOR Task is being DELAY!` 或
-`[freeRTOS] ROBOT core Task is being DELAY!`。
+**原计划让观察 `[freeRTOS] MOTOR Task is being DELAY!` 日志 —— 这条路走不通。**
+那四条 `LOGERROR`（`application/robot_task.h:73/90/109/126`）被 `-DDISABLE_LOG_SYSTEM`
+编译掉了，固件里根本不存在；而且 RTT 也不是串口。
 
-Expected: **不出现**。若出现，说明采集影响了控制 —— 最大嫌疑是 `%f` 格式化的 CPU 开销，
-退路见设计文档 §9.6（把 `%.6f` 降到 `%.3f`，或改正点格式化）。
+改用下面两条：
+
+1. **功能性判据（默认，够用）**：一边以 100 Hz 采集，一边给云台发连续变化的指令。
+   期望：手臂平稳跟随，不抖、不卡顿；采集期间与不采集期间的手感没有可察觉差别。
+   这是"控制没被拖慢"的直接用户级证据。
+2. **精确判据（可选，需要台架专用构建）**：临时把 `C_DEFS` 里的 `-DDISABLE_LOG_SYSTEM`
+   去掉（**不要提交**），用 J-Link RTT Viewer 观察那四条 DELAY 警告。期望：**不出现**。
+   注意这是**辅助**证据 —— 打开日志本身会增加 CPU 开销、改变时序与体积，不能当成验收依据。
+   （另：那些 `dt` 会打印成乱码，因为既有代码传的是指针而不是 `double`，见「验证手段的限制」。）
+
+若确实出现拖慢，最大嫌疑是 `%f` 格式化的 CPU 开销，退路见设计文档 §9.6
+（把 `%.6f` 降到 `%.3f`，或改正点格式化）。
 
 - [ ] **Step 7: 记录基线数据**
 
