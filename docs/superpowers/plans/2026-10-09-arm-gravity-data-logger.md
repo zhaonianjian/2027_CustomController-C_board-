@@ -19,8 +19,9 @@
   `usStackDepth`（`task.h:275` 明确写 "number of variables - not the number of bytes"），
   `cmsis_os.c` 中间**没有**除以 `sizeof(StackType_t)`。所以写 `1024` 实际分配的是 **4096 字节**。
   详见 Task 4 Step 4/7。
-- 因此同时把 `configTOTAL_HEAP_SIZE` 由 **15360** 提到 **20480**（`Core/Inc/FreeRTOSConfig.h:67`）。
-  15360 的堆装不下新任务：现有 5 个任务的栈就是 11264 字节，加上 TCB 与 6 条消息总线后余量很小。
+- 因此同时把 `configTOTAL_HEAP_SIZE` 由 **15360** 提到 **20480**（生效文件是 **`Inc/FreeRTOSConfig.h:67`**，
+  **不是** `Core/Inc/` 下的同名副本 —— `Makefile` 只 `-IInc`，详见 Task 4 Step 4）。
+  15360 的堆装不下新任务：全部 8 个任务的栈就要 14336 字节，加上 TCB 与 heap_4 块头后余量很小。
 - **绝不阻塞电机控制循环。** 采集模块内**不得出现 `__disable_irq()`**（会扰动 1 kHz 控制时序）。缓冲区满或 USB 忙时只允许丢弃 + 计数。
 - `stable` 恒为 `0`；`pose_id` 提供 setter 但第一阶段无调用方，恒为 `0`。
 - 只修改 `Src/`、`Core/Inc/`、`bsp/`、`modules/`、`application/`、`Makefile`、`tools/`。
@@ -704,7 +705,8 @@ Expected: 8 个 `T` 符号 —— `DataLogger_Init`、`DataLogger_SetEnable`、`
 - Modify: `application/gimbal/gimbal.h`
 - Modify: `application/gimbal/gimbal.c`
 - Modify: `application/robot_task.h`
-- Modify: `Core/Inc/FreeRTOSConfig.h:67`（`configTOTAL_HEAP_SIZE` 15360 → 20480）
+- Modify: `Inc/FreeRTOSConfig.h:67`（`configTOTAL_HEAP_SIZE` 15360 → 20480）
+  —— 是根 `Inc/`，**不是** `Core/Inc/`；后者是不参与编译的 CubeMX 残留，改它毫无反应也不报错。见 Step 4。
 
 **Interfaces:**
 - Consumes: `DataLoggerSample`、`DataLogger_Push`、`DataLogger_Drain`、`DataLogger_GetPoseId`、`DataLogger_Init`（Task 3）；`USBIsReady`（Task 1）；`arm_4310_test->measure.{angle,speed,torque}`、`arm_4310_test->smc.{angle_ref,speed_ref}`（J2，达妙 DM4310）；`arm_04_test` 的同名字段（J3，灵足 RS04）
@@ -792,7 +794,17 @@ void GimbalDataLogTask(void)
 
 - [ ] **Step 4: 抬高堆，再在 `application/robot_task.h` 注册任务**
 
-**先改 `Core/Inc/FreeRTOSConfig.h:67`：**
+**先改 `Inc/FreeRTOSConfig.h:67`：**
+
+> **注意路径：是根目录的 `Inc/`，不是 `Core/Inc/`。** 本工程同时存在 `Inc/FreeRTOSConfig.h` 与
+> `Core/Inc/FreeRTOSConfig.h` 两份**字节相同**的副本，但 `Makefile:232` 的 `C_INCLUDES` 只有
+> `-IInc`、**没有** `-ICore/Inc`，而全工程唯一的引用点 `Middlewares/Third_Party/FreeRTOS/Source/include/FreeRTOS.h:56`
+> 是 `#include "FreeRTOSConfig.h"` —— 引号形式先搜引用者自身目录（该目录无同名文件），再按 `-I` 列表
+> 落到 `Inc/`。所以**生效的是 `Inc/FreeRTOSConfig.h`**；改 `Core/Inc/` 那份编译毫无反应、也不报错。
+> 实证：只改 `Core/Inc/` 时 map 里 `ucHeap` 仍是 `0x3c00`，改 `Inc/` 后才变 `0x5000`。
+> `Core/Inc` + `Core/Src` 整棵是不参与编译的 CubeMX 残留（`Core/` 不出现在 `C_SOURCES` 里）。
+> 为免后人再踩（**本计划的作者就先踩了一次**），`Core/Inc/FreeRTOSConfig.h` 顶部已加注释指明它不是
+> 生效副本；当前两份数值保持一致。
 
 ```c
 #define configTOTAL_HEAP_SIZE                    ((size_t)20480)
@@ -801,7 +813,7 @@ void GimbalDataLogTask(void)
 （原值 `((size_t)15360)`。）
 
 为什么非改不可：FreeRTOS 的任务栈是从这个堆里 `pvPortMalloc` 出来的，而现有 5 个任务的栈
-就已经占掉 11264 字节 —— 见 Step 7 的账。15360 的堆再塞一个任务，`xTaskCreate` 会失败，
+就已经占掉 14336 字节 —— 见 Step 7 的账。15360 的堆再塞一个任务，`xTaskCreate` 会失败，
 而**失败是静默的**：`osThreadCreate` 返回 `NULL`，任务根本不会启动，既不报错也不崩，
 表现就是"电脑上一行数据都收不到"。RAM 现在只用了 26%（34240 B / 128 KB），加 5 KB 完全付得起。
 
@@ -881,14 +893,14 @@ arm-none-eabi-nm build/ENGINEER.elf | grep -E "GimbalDataLogTask|StartDATALOGTAS
 echo "=== 链接器 map 里也应有 (期望 >=1) ==="
 grep -c "StartDATALOGTASK" build/ENGINEER.map
 
-echo "=== DataLogger_* 查 .o —— 实体一定在, 只是不一定留在 ELF (期望 8) ==="
+echo "=== DataLogger_* 查 .o —— 实体一定在, 只是不一定留在 ELF (期望 9) ==="
 arm-none-eabi-nm build/data_logger.o | grep -c DataLogger
 ```
 
 Expected:
 - 第一条打印两行，形如 `0801xxxx T GimbalDataLogTask` / `0801xxxx T StartDATALOGTASK`；
 - 第二条输出 **≥ 1**；
-- 第三条输出 **8**。
+- 第三条输出 **9**（8 个公开符号 + 静态内部函数 `DataLogger_LoadHeader`；原先写 8 是漏算了它）。
 
 若 `StartDATALOGTASK` 或 `GimbalDataLogTask` 在 ELF 里缺失，说明**调用链没接上**（最常见的是 `osThreadCreate` 没注册，或函数体被 `#if 0` 之类包住了）—— 这是真正的失败信号。
 
@@ -897,22 +909,31 @@ Expected:
 **注意：这一步不能靠"看 `free heap` 打印"** —— `LOGINFO` 被 `-DDISABLE_LOG_SYSTEM` 编译掉了，
 任何日志都不会输出（见「验证手段的限制」）。改用静态算法 + map 检查。
 
-`osThreadDef` 的栈参数单位是**字**，每个字 4 字节。现有 5 个任务的账：
+`osThreadDef` 的栈参数单位是**字**，每个字 4 字节。账要算**全部**任务，不只是前 5 个：
 
-| 任务 | `osThreadDef` 实参 | 字节 |
-|---|---|---|
-| defaultTask | 128 | 512 |
-| motortask | 512 | 2048 |
-| daemontask | 128 | 512 |
-| robottask | 1024 | 4096 |
-| uitask | 1024 | 4096 |
-| **合计** | **2816 字** | **11264 B** |
+| 任务 | 创建处 | `osThreadDef` 实参(字) | 字节 |
+|---|---|---|---|
+| defaultTask | `Src/freertos.c:106` | 128 | 512 |
+| motortask | `application/robot_task.h` | 512 | 2048 |
+| daemontask | `application/robot_task.h` | 128 | 512 |
+| robottask | `application/robot_task.h` | 1024 | 4096 |
+| uitask | `application/robot_task.h` | 1024 | 4096 |
+| **datalogtask**（本任务新增） | `application/robot_task.h` | **512** | **2048** |
+| dmmotor 任务 | `modules/motor/DMmotor/dmmotor.c`（`OSTaskInit` 末尾的 `DMMotorControlInit()` 创建；`arm_4310_test` 已注册故 `idx ≥ 1`） | 512 | 2048 |
+| Idle | FreeRTOS 自动创建，用 `configMINIMAL_STACK_SIZE` | 128 | 512 |
+| **合计** | | **3584 字** | **14336 B** |
 
-加上 5 个 TCB（各约 100 B）与 6 条消息总线（chassis/gimbal/shoot 各 cmd+feed），
-**15360 B 的堆装下这一套之后已所剩无几** —— 这就是必须把堆抬到 20480 的原因。
+> 原先此处只列 5 个任务、合计 **11264 B —— 是错的，漏了 dmmotor 任务与 Idle 任务**。
+> 这正是 20480 这个数的依据，所以按 Task 4 的评审实测重算：8 个任务、栈 14336 B、
+> TCB 约 130–150 B × 8、heap_4 每块 8 B 块头 × 8，合计约 **15440–15600 B**，
+> 20480 仍余约 **4.9–5.0 KB**。**结论不变（20480 够用），但账本必须是对的。**
 
-改完之后堆的账变成：20480 − 11264（旧栈）− ~500（旧 TCB）− ~1.5K（总线）− 2048（新栈）
-− ~100（新 TCB）≈ **5 KB 余量**。可接受。
+另外，原先写的"6 条消息总线占 ~1.5K **FreeRTOS 堆**"也不对：`message_center` 用的是 newlib 的
+`malloc`（最终走 `_sbrk`），**不占 FreeRTOS 堆**（`pvPortMalloc` 的消费者只有任务）。这条偏保守，
+去掉之后余量更大。
+
+改完之后堆的账变成：20480 − 14336（全部任务栈）− ~1200（8 个 TCB）− 64（heap_4 块头）
+≈ **4.9 KB 余量**。可接受。
 
 **可执行的检查（LTO 免疫，因为它量的是 `.bss` 尺寸）：**
 

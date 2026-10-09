@@ -1,3 +1,19 @@
+/* !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+ * 这不是生效的配置文件!
+ *
+ * 本工程同时存在两份字节相同的 FreeRTOSConfig.h:
+ *      Inc/FreeRTOSConfig.h        <- 编译器实际用的就是这一份
+ *      Core/Inc/FreeRTOSConfig.h   <- 本文件, 不参与编译
+ *
+ * 依据: Makefile 的 C_INCLUDES 只有 -IInc, 没有 -ICore/Inc; 而全工程唯一的引用点是
+ * Middlewares/Third_Party/FreeRTOS/Source/include/FreeRTOS.h:56 的
+ * #include "FreeRTOSConfig.h", 引号形式按 -I 列表落到 Inc/。
+ * Core/Inc 与 Core/Src 整棵是 CubeMX 残留, 不出现在 C_SOURCES 里。
+ *
+ * 改这里编译不会有任何反应, 也不会报错 —— 表现只是"改了没效果", 极难排查。
+ * 要改配置请改 Inc/FreeRTOSConfig.h。
+ * !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! */
+
 /* USER CODE BEGIN Header */
 /*
  * FreeRTOS Kernel V10.3.1
