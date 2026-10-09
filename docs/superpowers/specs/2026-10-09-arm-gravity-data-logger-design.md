@@ -4,6 +4,15 @@
 状态：待评审
 来源方案：《六轴主从示教主臂_C板数据采集方案》
 
+> **回填说明（实现期修订，2026-10-09）：** 本文是设计期的快照。实现过程中实测纠正了若干处
+> 数值与路径，已就地改在本文件中，凡改动处均以「**实测**」标出。执行时以
+> `docs/superpowers/plans/2026-10-09-arm-gravity-data-logger.md` 为准。
+> 三处最要紧的纠正：① 生效的 FreeRTOS 配置头是根 `Inc/FreeRTOSConfig.h`，**不是** `Core/Inc/`
+> 下的同名副本（后者不参与编译，改它不报错也不生效）；② `osThreadDef` 的栈参数单位是**字**不是字节，
+> 采集任务栈是 512 字 = 2048 B（不是设计时以为的 1024 B），堆随之由 15360 抬到 20480；
+> ③ 本工程全局定义了 `-DDISABLE_LOG_SYSTEM`，**所有日志都不输出**，设计里以"看打印"为判据的地方
+> 均已改。
+
 ---
 
 ## 1. 背景与目标
@@ -66,8 +75,8 @@ gravity_data/*.csv   →   后续 MATLAB 拟合
 | `Core/Src/`、`USB_DEVICE/App/` 与 `Src/` 下同名文件**内容完全一致**（是镜像，不参与编译） | `diff -q` 已验证 |
 | 编译选项 `-Og -Werror -ffunction-sections`，链接 `-flto --gc-sections -specs=nano.specs` | [Makefile:293](../../../Makefile#L293)、[Makefile:315](../../../Makefile#L315) |
 | `C_SOURCES` / `C_INCLUDES` 是**显式列表**，不是通配 | [Makefile:39](../../../Makefile#L39)、[Makefile:230](../../../Makefile#L230) |
-| FreeRTOS 堆仅 15360 B | [Core/Inc/FreeRTOSConfig.h:67](../../../Core/Inc/FreeRTOSConfig.h#L67) |
-| 现有任务栈：defaultTask 128、motortask 512、daemontask 128、robottask 1024、uitask 1024 | [Src/freertos.c:106](../../../Src/freertos.c#L106)、[robot_task.h:43-53](../../../application/robot_task.h#L43-L53) |
+| FreeRTOS 堆仅 15360 B（**实测**：实现时抬到 **20480**，见计划 Task 4） | [Inc/FreeRTOSConfig.h:67](../../../Inc/FreeRTOSConfig.h#L67) —— 生效的是根 `Inc/`，**不是** `Core/Inc/` 下的同名副本（后者不参与编译） |
+| 现有任务栈（单位是**字**，4 字节）：defaultTask 128、motortask 512、daemontask 128、robottask 1024、uitask 1024、**dmmotor 128**（`dmmotor.c:528`，**实测**补漏） | [Src/freertos.c:106](../../../Src/freertos.c#L106)、[robot_task.h:43-53](../../../application/robot_task.h#L43-L53)、[dmmotor.c:528](../../../modules/motor/DMmotor/dmmotor.c#L528) |
 | `MX_USB_DEVICE_Init()` 在 `StartDefaultTask`（Normal 优先级）开头调用 | [Src/freertos.c:125](../../../Src/freertos.c#L125) |
 | `USBInit()` / `USBTransmit()` 已存在，但**当前无任何有效调用点**（`HostInit`、`VisionInit` 的调用处都被注释掉了） | [bsp_usb.c:19](../../../bsp/usb/bsp_usb.c#L19)、[bsp_usb.c:28](../../../bsp/usb/bsp_usb.c#L28) |
 | 发送完成回调机制已存在且**未被使用**：`CDCInitRxbufferNcallback(tx_cbk, rx_cbk)` | [Src/usbd_cdc_if.c:326](../../../Src/usbd_cdc_if.c#L326) |
@@ -403,7 +412,8 @@ C 端的表头主要是给 `screen`/串口助手调试用的。
 `DataLogger_Init()` = 注册回调 + 预装表头 + 置使能。
 
 **栈与堆：** 槽位与长度表是 `static`（进 `.bss`，1280 B + 16 B），不吃 FreeRTOS 堆。
-新任务栈 1024 B 从 15360 B 的堆里出。
+新任务栈 **2048 B（512 字，不是设计时以为的 1024 B —— `osThreadDef` 末参单位是字）** 从堆里出；
+堆同时由 15360 抬到 20480。
 
 ### 6.4 应用层胶水 `GimbalDataLogTask`
 
@@ -451,7 +461,7 @@ osThreadId dataLogTaskHandle;
 void StartDATALOGTASK(void const *argument);
 
 /* OSTaskInit() 内, 与其它任务并列: */
-osThreadDef(datalogtask, StartDATALOGTASK, osPriorityLow, 0, 1024);
+osThreadDef(datalogtask, StartDATALOGTASK, osPriorityLow, 0, 512);   /* 512 字 = 2048 B */
 dataLogTaskHandle = osThreadCreate(osThread(datalogtask), NULL);
 
 __attribute__((noreturn)) void StartDATALOGTASK(void const *argument)
@@ -469,8 +479,11 @@ __attribute__((noreturn)) void StartDATALOGTASK(void const *argument)
 
 **优先级 `osPriorityLow`**：低于 Normal 的 motortask 与 robottask，不可能拖慢控制。
 
-**栈 1024 B（不是 512）**：motortask 的 512 B 是给*偶发*的 `%f` 日志配的；这里每个周期
-要格式化 10 个浮点，不共用那个预算。
+**栈 2048 B = 512 字（不是 4096 B，也不是设计初稿写的 1024 B）**：`osThreadDef` 的末参单位是
+**字**不是字节，它被原样传给 `xTaskCreate` 的 `usStackDepth`（`task.h:275`），中间不除以
+`sizeof(StackType_t)` —— 所以 512 字 = 2048 B，写 1024 会变成 4096 B 直接撑爆堆。给到 2 KB 是因为
+每个周期要格式化 10 个浮点，newlib 的浮点 printf 栈开销不小；且本工程没开
+`configCHECK_FOR_STACK_OVERFLOW`，栈溢出不会报错、只会静默踩内存。
 
 **顺序安全性：** `defaultTask`（Normal）在让出前会先跑完 `MX_USB_DEVICE_Init()`；
 而本任务（Low）优先级更低，必然后跑。何况 `USBIsReady()` 与 `USBTransmit()`
@@ -569,9 +582,17 @@ nm build/data_logger.o | grep DataLogger
 
 ### 8.3 堆余量
 
-`StartDATALOGTASK` 开头打印的 `xPortGetFreeHeapSize()` 应 > 0 且有余量。
-15 KB 堆里现有 5 个任务栈共 2816 B + TCB + 消息中心队列，新增 1024 B + TCB ≈ 1124 B。
-若余量不足，先降到 512 B 栈并实测是否溢出。
+**实测：这一步不能靠读打印。** `-DDISABLE_LOG_SYSTEM` 把 `LOGINFO` 展开成了空，`StartDATALOGTASK`
+里那句 `xPortGetFreeHeapSize()` 一行都不会输出 —— 要看只能用 J-Link 读变量。
+
+静态账（`osThreadDef` 末参单位是**字**，×4 = 字节）：原有 6 个动态任务栈共 2944 字 = **11776 B**，
+新增 `datalogtask` 512 字 = 2048 B，7 个动态任务共 3456 字 = **13824 B**；加 7 个 TCB
+（实测 `TCB_t` ≈ 100 B）与 heap_4 的 14 个 8 B 块头，合计约 15.0 KB。堆抬到 20480 后余
+**约 5.5–5.7 KB**。Idle 任务走 `configSUPPORT_STATIC_ALLOCATION` 静态分配，**不占这个堆**。
+
+所以**不需要**降栈。运行时若堆真的不够，表现是 `xTaskCreate` **静默失败** —— `osThreadCreate`
+返回 `NULL`，任务压根不启动，既不报错也不崩，症状就是"电脑上一行数据都收不到"。
+反过来说，"台架能收到 13 列数据"本身就是堆够用的充分证据。
 
 ### 8.4 链路验证（台架）
 
