@@ -130,6 +130,7 @@ modules/algorithm/trajectory_planning.c \
 modules/algorithm/smc.c \
 modules/bluetooth/HC05.c \
 modules/BMI088/bmi088.c \
+modules/data_logger/data_logger.c \
 modules/imu/BMI088driver.c \
 modules/imu/BMI088Middleware.c \
 modules/imu/ins_task.c \
@@ -262,6 +263,7 @@ C_INCLUDES =  \
 -Imodules/algorithm \
 -Imodules/bluetooth \
 -Imodules/BMI088 \
+-Imodules/data_logger \
 -Imodules/imu \
 -Imodules/ist8310 \
 -Imodules/master_machine \
