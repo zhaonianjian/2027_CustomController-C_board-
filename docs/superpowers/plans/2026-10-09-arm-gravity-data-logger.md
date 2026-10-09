@@ -645,7 +645,7 @@ print('OK: 13 columns, fits in LOGGER_LINE_SIZE')
 "
 ```
 
-Expected: `specifiers = 13`、`worst-case line length = 130`、`OK: 13 columns, fits in LOGGER_LINE_SIZE`。
+Expected: `specifiers = 13`、`worst-case line length = 134`、`OK: 13 columns, fits in LOGGER_LINE_SIZE`。
 
 这一步同时验证了 **列数正好 13** 和 **行长有余量**。
 
