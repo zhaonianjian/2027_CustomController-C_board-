@@ -15,6 +15,8 @@
 #include "buzzer.h"
 #include "ysmotor.h"
 #include "dmmotor.h"
+#include "gimbal.h"
+#include "data_logger.h"
 
 #include "bsp_log.h"
 
@@ -23,12 +25,14 @@ osThreadId robotTaskHandle;
 osThreadId motorTaskHandle;
 osThreadId daemonTaskHandle;
 osThreadId uiTaskHandle;
+osThreadId dataLogTaskHandle;
 
 void StartINSTASK(void const *argument);
 void StartMOTORTASK(void const *argument);
 void StartDAEMONTASK(void const *argument);
 void StartROBOTTASK(void const *argument);
 void StartUITASK(void const *argument);
+void StartDATALOGTASK(void const *argument);
 
 /**
  * @brief 初始化机器人任务,所有持续运行的任务都在这里初始化
@@ -51,6 +55,15 @@ void OSTaskInit()
 
     osThreadDef(uitask, StartUITASK, osPriorityNormal, 0, 1024);
     uiTaskHandle = osThreadCreate(osThread(uitask), NULL);
+
+    /* 采集任务: 优先级最低, 低于 Normal 的 motortask/robottask, 不可能拖慢控制.
+     *
+     * ! 最后一个参数的单位是"字"(4 字节), 不是字节 —— 它原样进 xTaskCreate 的 usStackDepth
+     *   (task.h:275). 所以 512 字 = 2048 字节. 写 1024 会是 4096 字节, 直接撑爆堆.
+     *   给到 2KB 是因为每周期要格式化 10 个浮点, newlib 的浮点 printf 栈开销不小;
+     *   且本工程没开 configCHECK_FOR_STACK_OVERFLOW, 栈溢出不会报错, 只会静默踩内存. */
+    osThreadDef(datalogtask, StartDATALOGTASK, osPriorityLow, 0, 512);
+    dataLogTaskHandle = osThreadCreate(osThread(datalogtask), NULL);
 
     // HTMotorControlInit(); // 没有注册HT电机则不会执行
     // YSMotorControlInit();
@@ -138,5 +151,22 @@ __attribute__((noreturn)) void StartUITASK(void const *argument)
         // 每给裁判系统发送一包数据会挂起一次,详见UITask函数的refereeSend()
         UITask();
         osDelay(1); // 即使没有任何UI需要刷新,也挂起一次,防止卡在UITask中无法切换
+    }
+}
+
+__attribute__((noreturn)) void StartDATALOGTASK(void const *argument)
+{
+    /* 注册 USB 发送完成回调 + 预装表头. 必须在收数之前跑,
+     * 否则槽位永远不会被释放(第一个槽发出去就再也回不来) */
+    DataLogger_Init();
+
+    LOGINFO("[freeRTOS] DataLog Task Start, free heap = %u",
+            (unsigned int)xPortGetFreeHeapSize());
+
+    for (;;)
+    {
+        // 100Hz
+        GimbalDataLogTask();
+        osDelay(10);
     }
 }

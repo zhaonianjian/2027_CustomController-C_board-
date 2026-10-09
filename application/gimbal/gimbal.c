@@ -11,6 +11,9 @@
 #include "servo_motor.h"
 #include "trajectory_planning.h"
 #include "host_communication.h"
+#include "data_logger.h"
+#include "main.h" /* HAL_GetTick */
+#include "bsp_usb.h"
 
 static DMMotorInstance *arm_4310_test; //测试电机
 static RSMotorInstance *arm_04_test;
@@ -176,4 +179,52 @@ void GimbalTask()
 
     // 推送消息
     PubPushMessage(gimbal_pub, (void *)&gimbal_feedback_data);
+}
+
+/**
+ * @brief 采集一次 J2/J3 数据并交给 data_logger. 100Hz 调用.
+ *
+ * 映射(与 GimbalTask 里的约定一致):
+ *   J2 = arm_4310_test (达妙 DM4310, can1 tx_id 9)
+ *   J3 = arm_04_test    (灵足 RS04,   can1 tx_id 6)
+ *
+ * q_des/dq_des 取 smc.angle_ref / smc.speed_ref 而不是 gimbal_cmd_recv.target_arm_angle[]:
+ * 前者与 measure.angle/speed 在同一坐标系(都是符号翻转之后的), 误差列才有物理意义;
+ * 后者是翻转之前的应用层指令, motor_reverse_flag 置位时误差列就是错的.
+ *
+ * ! 停止状态下 SMC 每周期把目标锁到当前角度, 所以那时 q_des == q_actual —— 这是如实反映,
+ *   不是 bug. 拟合时不要把停止态样本当成"指令 = 某姿态".
+ */
+void GimbalDataLogTask(void)
+{
+    DataLoggerSample s;
+
+    /* USB 未枚举完成时不采样: 否则环形缓冲会先攒满 70ms 陈旧数据,
+     * 等主机连上再一次性倒出去 */
+    if (!USBIsReady())
+    {
+        return;
+    }
+
+    s.timestamp_us = HAL_GetTick() * 1000U;
+    s.pose_id = DataLogger_GetPoseId();
+
+    /* J2 = 达妙 DM4310 */
+    s.q2_actual = arm_4310_test->measure.angle;
+    s.dq2_actual = arm_4310_test->measure.speed;
+    s.tau2_fb = arm_4310_test->measure.torque;
+    s.q2_des = arm_4310_test->smc.angle_ref;
+    s.dq2_des = arm_4310_test->smc.speed_ref;
+
+    /* J3 = 灵足 RS04 */
+    s.q3_actual = arm_04_test->measure.angle;
+    s.dq3_actual = arm_04_test->measure.speed;
+    s.tau3_fb = arm_04_test->measure.torque;
+    s.q3_des = arm_04_test->smc.angle_ref;
+    s.dq3_des = arm_04_test->smc.speed_ref;
+
+    s.stable = 0; /* 第一阶段不做静止判定 */
+
+    DataLogger_Push(&s);
+    DataLogger_Drain();
 }
