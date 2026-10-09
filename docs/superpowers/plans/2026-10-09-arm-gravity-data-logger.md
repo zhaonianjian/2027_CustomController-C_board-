@@ -228,14 +228,23 @@ Expected: 两行，形如 `00000000 T USBIsReady` / `00000000 T USBTransmit`（`
 
 - [ ] **Step 1: 先确认问题确实存在**
 
+**查 `vfprintf_float`，不要查 `_printf_float`** —— 后者在改动前就已经是 1（见下方说明），
+拿它做"改动前应为 0"的判断会直接得到错误结论。
+
 ```bash
 export PATH="/d/msys2/ucrt64/bin:$PATH"
-grep -c "_printf_float" build/ENGINEER.map
+printf 'vfprintf_float -> '; grep -c "vfprintf_float" build/ENGINEER.map
+printf '_printf_float  -> '; grep -c "_printf_float"  build/ENGINEER.map
 ```
 
-Expected: `0`（现在浮点 printf 没被链接进去）。
+Expected: `vfprintf_float -> 0`，`_printf_float -> 1`（两个数都要记下来，Step 3 要对比）。
 
-如果文件不存在，先跑一次完整构建再查。
+**为什么 `_printf_float` 基线是 1 而不是 0：** `LDFLAGS` 里有 `--cref`，map 会带一张交叉引用表；
+而 newlib-nano 的**整数版** `libc_nano.a(libc_a-nano-svfprintf.o)` 本来就把 `_printf_float`
+列为它要引用的符号，所以这个名字**在加 flag 之前就出现在 map 里**（实测：出现在 map 第 11565 行，
+来源就是那个 `.o`）。真正只在链接了浮点引擎后才出现的是 `vfprintf_float`。
+
+如果 `build/ENGINEER.map` 不存在，先跑一次完整构建再查。
 
 - [ ] **Step 2: 修改 `Makefile` 的 LDFLAGS**
 
@@ -259,14 +268,32 @@ LDFLAGS = $(MCU) -specs=nano.specs -u _printf_float -T$(LDSCRIPT) $(LIBDIR) $(LI
 
 ```bash
 export PATH="/d/msys2/ucrt64/bin:$PATH" && make -j8
-grep -c "_printf_float" build/ENGINEER.map
+printf 'vfprintf_float -> '; grep -c "vfprintf_float" build/ENGINEER.map
+printf '_printf_float  -> '; grep -c "_printf_float"  build/ENGINEER.map
 ```
 
-Expected: 构建退出码 0；`grep -c` 返回 **≥ 1**（从 0 变成非 0，证明 `_printf_float` 被拉进来了）。
+Expected: 构建退出码 0；**`vfprintf_float` 从 `0` 变成 ≥ 1**（实测 31 —— 这才是"浮点 printf
+真的被链接进来了"的证据）；`_printf_float` 从 `1` 变成更大（实测 3）。
+
+**这一步的判据只能是 `vfprintf_float` 的 `0 → 非 0`。** 若只查 `_printf_float` 是否 `≥ 1`，
+那么**改动前后都成立**，这一步就什么也没验证 —— 一个永远通过的检查比没有检查更糟。
+
+可选的旁证：`grep -n "libc_a-dtoa\|libc_a-mprec" build/ENGINEER.map` 应能查到
+浮点转换的核心目标文件被拉进来。
 
 - [ ] **Step 4: 确认 flash 增量可接受**
 
-对比 Task 1 记录的 FLASH 数字。预期增加约 1.5–3 KB。当前占用 1 MB 的 6.68%，余量充足。若增量超过 10 KB，停下来报告，不要继续。
+对比 Task 1 记录的 FLASH 数字。**实测增量 ≈ +15980 B（约 15.6 KB）**，即
+FLASH `70588 B (6.73%)` → `86568 B (8.26%)`；RAM `33864 B` → `34240 B`。
+
+原计划写的"预期 1.5–3 KB"和"超过 10 KB 就停下来"**都被实测推翻了，以本节的数字为准**。
+多出来的量在 newlib 的浮点转换引擎上（`libc_a-dtoa` / `libc_a-mprec` / `libc_a-locale` /
+`libc_a-localeconv`），不是浪费。裁定：**接受**这个增量，不改为手写定点格式化。理由：
+余量充足（1 MB 里还剩约 955 KB），而手写格式化要新写并新验一套容易出错的浮点转字符串代码，
+拿它换 15 KB 在这颗芯片上不划算。
+
+**仍然要做的判断**是 CPU 开销而非 flash：`%.6f` × 10 列 @ 100 Hz 的格式化耗时，
+由 Task 6 Step 6 用「电机控制任务是否被拖慢」来兜（见设计文档 §9.6 的退路）。
 
 - [ ] **Step 5: Checkpoint**
 
@@ -1190,6 +1217,6 @@ Expected: **不出现**。若出现，说明采集影响了控制 —— 最大�
 - [ ] `make -j8` 在 `-Werror` 下零警告
 - [ ] `py -3 tools/test_record_data.py -v` 全部通过
 - [ ] `arm-none-eabi-nm build/ENGINEER.elf` 里能看到 `StartDATALOGTASK` 与 `GimbalDataLogTask`（线程入口，地址被取走，不受 `-flto` 内联影响）
-- [ ] `grep -c _printf_float build/ENGINEER.map` ≥ 1
+- [ ] `grep -c vfprintf_float build/ENGINEER.map` ≥ 1（**不要用 `_printf_float` 判**，它的基线就已经是 1，见 Task 2 Step 1）
 - [ ] Task 6 的 6 项台架测试全部通过，尤其是不插线开机与运行中拔线**都不死机**
 - [ ] 采到至少一组 13 列、~100 Hz、浮点列非空的 CSV
