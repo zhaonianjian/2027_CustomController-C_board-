@@ -8,8 +8,8 @@
  * 足以吸收 USB 主机端的抖动 */
 #define LOGGER_RING_SLOTS 8
 
-/* 单行上限. 最坏情况约 130 字节(timestamp_us 10 + pose_id 5 + 10个宽浮点
- * "-12.570000" 共 100 + 12个逗号 + stable 1 + "\r\n" 2), 160 有余量.
+/* 单行上限. 最坏情况 134 字节(timestamp_us 10 + pose_id 5 + 10 个宽浮点
+ * "-12.570000" 共 100 + stable 5 + 字面量 14[12 个逗号 + "\r\n"]), 160 有余量.
  * 超过则整行丢弃 —— 宁可丢, 不发行数不对的残缺行 */
 #define LOGGER_LINE_SIZE 160
 
@@ -31,9 +31,16 @@ static uint16_t slot_len[LOGGER_RING_SLOTS];
 static volatile uint8_t head;    /* 下一个可写槽位 */
 static volatile uint8_t tail;    /* 队首(可能是待发, 也可能正在传输) */
 static volatile uint8_t tx_busy; /* 1 = USB 正在占用 slots[tail] */
-static uint8_t enabled;
+
+/* volatile: 由 SetEnable 写、Push 读; 若二者处于不同上下文, 缺了它 Push 被内联时
+ * 该判断可能被提升到循环外, 开关会被静默忽略 */
+static volatile uint8_t enabled;
 static uint16_t pose_id;
-static DataLogger_Stats_s stats;
+
+/* volatile: 由采样任务写(Push/Drain), 由另一条遥测/调试路径读(GetStats)。
+ * 缺了它 -flto 可能把 GetStats 里的读提升到循环外, 永远读到陈旧快照 ——
+ * 而这两个计数正是"主机停止读取时只丢数据不阻塞"的台架证据 */
+static volatile DataLogger_Stats_s stats;
 
 static void DataLogger_LoadHeader(void)
 {
@@ -71,6 +78,9 @@ void DataLogger_SetEnable(uint8_t on)
 
 void DataLogger_SetPoseId(uint16_t id)
 {
+    /* ! 本函数只写模块内的 pose_id, 而 Push 格式化的列取自 s->pose_id(结构体),
+     *   两者互不相通. 调用方(采样循环)必须自己把 DataLogger_GetPoseId() 拷进
+     *   DataLoggerSample.pose_id, 否则设了也不会出现在 CSV 里 */
     pose_id = id;
 }
 
@@ -139,6 +149,15 @@ void DataLogger_Drain(void)
 void DataLogger_OnTxComplete(uint16_t len)
 {
     (void)len;
+
+    /* 幂等保护(加固, 非修复现有缺陷): 真实硬件下不可能的重复完成回调若发生,
+     * 无条件推进 tail 会让环形失步. 没有在途传输时直接返回, 不动任何索引.
+     * 注: 采样任务侧的窗口(USBTransmit 返回到 tx_busy=1 之间)由 USB FS 的
+     * 总线传输耗时(数十 µs 起)兜住, 回调不可能抢进那个窗口 */
+    if (tx_busy == 0U)
+    {
+        return;
+    }
 
     tail = (uint8_t)((tail + 1U) % LOGGER_RING_SLOTS);
     __DMB(); /* 保证 tail 的更新先于 tx_busy 对任务侧可见 */
