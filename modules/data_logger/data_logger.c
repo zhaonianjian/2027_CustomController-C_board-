@@ -152,6 +152,16 @@ void DataLogger_Drain(void)
 
     if (USBTransmit((uint8_t *)slots[tail], slot_len[tail]) == USBD_OK)
     {
+        /* ! 已知残留(终审确认复审发现, 未修 —— 见台账 Ruling 22):
+         *   "USBTransmit 返回"与"tx_busy = 1U"之间只有几条指令, 而本任务是最低
+         *   优先级, 可被 USB ISR 抢占. 若该 IN 事务恰在此窗口内完成, OnTxComplete
+         *   进来时 tx_busy 仍是 0, 会被幂等守卫挡掉、不推进 tail; 任务恢复后再置
+         *   tx_busy = 1 —— 此时已无在途传输也无新回调, 于是 Drain 永久提前返回,
+         *   连接状态下日志停住(拔插一次即可解除).
+         *   概率很低(窗口 ≈ 数 ns, FS 主机轮询 ≈ 1 ms), 不阻塞控制回路、不损坏数据.
+         *   彻底修法: 把 tx_busy = 1U 提到 USBTransmit 之前、失败时回滚, 或用临界区
+         *   包住"提交 + 置位". 未在本次改的理由: 它触及 head/tail/tx_busy 这套免锁
+         *   协议, 该协议已过三轮评审, 临交付前做无对等评审的并发改动风险大于收益. */
         tx_busy = 1U; /* 槽位所有权交给 USB, tail 暂不推进 */
         stats.sent++;
     }
@@ -165,8 +175,10 @@ void DataLogger_OnTxComplete(uint16_t len)
 
     /* 幂等保护(加固, 非修复现有缺陷): 真实硬件下不可能的重复完成回调若发生,
      * 无条件推进 tail 会让环形失步. 没有在途传输时直接返回, 不动任何索引.
-     * 注: 采样任务侧的窗口(USBTransmit 返回到 tx_busy=1 之间)由 USB FS 的
-     * 总线传输耗时(数十 µs 起)兜住, 回调不可能抢进那个窗口 */
+     * ! 此处原有一句断言 —— "采样任务侧的窗口由总线传输耗时(数十 µs 起)兜住,
+     *   回调不可能抢进那个窗口" —— **不成立**, 已删除. FS 主机的 IN 轮询与任务
+     *   指令流无同步关系, 帧边界可以落在那个几 ns 的窗口内. 该残留的完整说明与
+     *   彻底修法见 Drain 里提交处的注释与台账 Ruling 22 */
     if (tx_busy == 0U)
     {
         return;
