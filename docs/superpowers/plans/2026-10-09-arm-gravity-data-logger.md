@@ -34,8 +34,17 @@
 
 1. `arm-none-eabi-gcc -fsyntax-only` —— 单文件类型检查（快，不链接）
 2. 完整 `make -j8` —— `-Werror` 必须零警告
-3. `nm` / `.map` 符号检查 —— 因为 `-Wl,--gc-sections` 会裁掉未被引用的段
-4. 台架实测（Task 6）
+3. `arm-none-eabi-nm build/<文件>.o` —— 证明某函数**被编译出来了**
+4. `grep build/ENGINEER.map` —— 证明某符号**被链进了固件**
+5. 台架实测（Task 6）
+
+**规则（已实测，不要自创断言）：**
+
+- **不要用 `arm-none-eabi-nm build/ENGINEER.elf | grep <函数名>` 来断言"这个函数被链接了"。** 本工程开了 `-flto`，**只有一个调用点的函数会被内联掉**，ELF 符号表里就没有它 —— 断言"必须出现"会**假失败**。实测反例：`RSMotorSMCInit` 明明被 `gimbal.c:65` 调用，`arm-none-eabi-nm build/ENGINEER.elf | grep -c RSMotorSMCInit` → **`0`**。
+- **能在 ELF / `.map` 里安全断言的，只有「地址被取走的函数」** —— 即线程入口。它们的地址要写进 `osThreadDef`，编译器必须保留实体。实测：`GimbalTask`、`StartMOTORTASK`、`StartROBOTTASK` 在 ELF 里都是 `T`。所以 `StartDATALOGTASK` 是可断言的，`DataLogger_Push` 不是。
+- **`.o` 的符号表则不受内联影响**：全局符号仍然在（`-flto` 下 `.o` 存的是 GIMPLE，但符号表完整）。实测：`arm-none-eabi-nm build/rsmotor.o` → 41 个符号含 `T RSMotorSMCInit`。**要证明某函数写出来了，就查它所在的 `.o`。**
+- **不要靠 `grep` ELF 里的字符串常量来验证。** `Makefile:223` 定义了 `-DDISABLE_LOG_SYSTEM`，所有 `LOGINFO`/`LOGERROR` 的格式串都被编译掉了。实测：`grep -ac "USB init success" build/ENGINEER.elf` → **`0`**。
+- 裸 `nm` **不可用**（PATH 里只有 `arm-none-eabi-nm`），必须写全名。
 
 Python 侧有真实的测试（Python 3.13 可用，`unittest` 是标准库）。
 
@@ -167,12 +176,15 @@ arm-none-eabi-gcc -fsyntax-only \
   -IMiddlewares/ST/STM32_USB_Device_Library/Core/Inc \
   -IMiddlewares/ST/STM32_USB_Device_Library/Class/CDC/Inc \
   -IDrivers/CMSIS/Device/ST/STM32F4xx/Include -IDrivers/CMSIS/Include \
+  -IMiddlewares/Third_Party/SEGGER/RTT -IMiddlewares/Third_Party/SEGGER/Config \
   -Ibsp -Ibsp/usb -Ibsp/log -Ibsp/dwt \
   -DSTM32F407xx -DUSE_HAL_DRIVER \
   bsp/usb/bsp_usb.c && echo "EXITCODE=0 SYNTAX OK"
 ```
 
 Expected: 打印 `EXITCODE=0 SYNTAX OK`，无任何错误。
+
+**注意那两个 SEGGER 路径不能省：** `bsp_usb.c:13` include 了 `bsp_log.h`，而 `bsp_log.h:4-5` 又 include 了 `SEGGER_RTT.h` 与 `SEGGER_RTT_Conf.h`。少了它们会报 `SEGGER_RTT.h: No such file or directory`，看起来像代码有错，其实是 include 列表不全。这两条与 `Makefile:243-244` 一致。
 
 - [ ] **Step 4: 完整构建**
 
@@ -187,10 +199,13 @@ Expected: 退出码 0，无警告（`-Werror`）。末尾打印 flash/RAM 占用
 - [ ] **Step 5: 符号检查**
 
 ```bash
-nm build/bsp_usb.o | grep -E "USBIsReady|USBTransmit"
+export PATH="/d/msys2/ucrt64/bin:$PATH"
+arm-none-eabi-nm build/bsp_usb.o | grep -E "USBIsReady|USBTransmit"
 ```
 
 Expected: 两行，形如 `00000000 T USBIsReady` / `00000000 T USBTransmit`（`T` 表示已定义的全局符号）。
+
+查的是 `build/bsp_usb.o` 而不是 `ENGINEER.elf`：`-flto` 会把只有一个调用点的函数内联掉，ELF 里可能查不到它们（原因见上文「验证手段的限制」）。
 
 - [ ] **Step 6: Checkpoint**
 
@@ -599,12 +614,13 @@ Expected: 退出码 0，无警告。
 - [ ] **Step 7: 符号检查**
 
 ```bash
-nm build/data_logger.o | grep DataLogger
+export PATH="/d/msys2/ucrt64/bin:$PATH"
+arm-none-eabi-nm build/data_logger.o | grep DataLogger
 ```
 
 Expected: 8 个 `T` 符号 —— `DataLogger_Init`、`DataLogger_SetEnable`、`DataLogger_SetPoseId`、`DataLogger_GetPoseId`、`DataLogger_Push`、`DataLogger_Drain`、`DataLogger_OnTxComplete`、`DataLogger_GetStats`。
 
-注意：此时这些符号**只会出现在 `data_logger.o` 里，不出现在 `ENGINEER.elf` 里** —— 因为 `-Wl,--gc-sections` 会裁掉无人引用的段（还没有任何代码调用它们）。Task 4 完成后再查 ELF，那时它们必须出现。
+注意：这一步**只查 `.o`，不要去查 `ENGINEER.elf`**。此时这些函数还没人调用；Task 4 接上以后，`-flto` 会把它们**内联进调用点**，ELF 符号表里**依然可能一个都查不到** —— 那是正常的，不是接线断了。要验证"接线成功"，查 `StartDATALOGTASK` / `GimbalDataLogTask`（Task 4 Step 6），它们是线程入口，地址被取走，必须保留。
 
 - [ ] **Step 8: 索引推演（没有单元测试，这是替代品）**
 
@@ -790,11 +806,27 @@ Expected: 退出码 0，无警告。
 
 - [ ] **Step 6: 确认采集模块现在真的被链进固件**
 
+本工程开了 `-flto`，**不能靠"`DataLogger_Push` 出现在 ELF 里"来判断接线成功** —— 只有一个调用点的函数会被内联掉（反例见上文「验证手段的限制」）。改用**地址被 `osThreadDef` 取走的线程入口**，编译器必须保留它的实体：
+
 ```bash
-nm build/ENGINEER.elf | grep -E "DataLogger_(Push|Drain|Init)|GimbalDataLogTask|USBIsReady"
+export PATH="/d/msys2/ucrt64/bin:$PATH"
+
+echo "=== 线程入口必须在 ELF 里(地址被取走, 内联不掉) ==="
+arm-none-eabi-nm build/ENGINEER.elf | grep -E "GimbalDataLogTask|StartDATALOGTASK"
+
+echo "=== 链接器 map 里也应有 (期望 >=1) ==="
+grep -c "StartDATALOGTASK" build/ENGINEER.map
+
+echo "=== DataLogger_* 查 .o —— 实体一定在, 只是不一定留在 ELF (期望 8) ==="
+arm-none-eabi-nm build/data_logger.o | grep -c DataLogger
 ```
 
-Expected: 全部出现。**这一步与 Task 3 Step 7 的区别很重要** —— Task 3 时这些符号只在 `.o` 里；现在 `gimbal.c` 引用了它们，`--gc-sections` 就必须保留，所以必须出现在 ELF 里。若某个符号缺失，说明调用链没接上（最常见的是 `GimbalDataLogTask` 没被 `StartDATALOGTASK` 调用，或函数体被 `#if 0` 之类包住了）。
+Expected:
+- 第一条打印两行，形如 `0801xxxx T GimbalDataLogTask` / `0801xxxx T StartDATALOGTASK`；
+- 第二条输出 **≥ 1**；
+- 第三条输出 **8**。
+
+若 `StartDATALOGTASK` 或 `GimbalDataLogTask` 在 ELF 里缺失，说明**调用链没接上**（最常见的是 `osThreadCreate` 没注册，或函数体被 `#if 0` 之类包住了）—— 这是真正的失败信号。
 
 - [ ] **Step 7: 确认任务栈占用没有超堆**
 
@@ -1157,7 +1189,7 @@ Expected: **不出现**。若出现，说明采集影响了控制 —— 最大�
 - [ ] Task 1–6 全部 Checkpoint 通过
 - [ ] `make -j8` 在 `-Werror` 下零警告
 - [ ] `py -3 tools/test_record_data.py -v` 全部通过
-- [ ] `nm build/ENGINEER.elf` 里能看到 `DataLogger_*` 与 `GimbalDataLogTask`
+- [ ] `arm-none-eabi-nm build/ENGINEER.elf` 里能看到 `StartDATALOGTASK` 与 `GimbalDataLogTask`（线程入口，地址被取走，不受 `-flto` 内联影响）
 - [ ] `grep -c _printf_float build/ENGINEER.map` ≥ 1
 - [ ] Task 6 的 6 项台架测试全部通过，尤其是不插线开机与运行中拔线**都不死机**
 - [ ] 采到至少一组 13 列、~100 Hz、浮点列非空的 CSV
