@@ -369,7 +369,7 @@ FLASH `70588 B (6.73%)` → `86568 B (8.26%)`；RAM `33864 B` → `34240 B`。
 /* 一条采样记录。字段与 CSV 的 13 列一一对应 */
 typedef struct
 {
-    uint32_t timestamp_us; /* 字段名是微秒, 实际分辨率 1ms (HAL_GetTick*1000) */
+    uint32_t timestamp_us; /* 字段名是微秒, 实际分辨率 1ms (osKernelSysTick*1000) */
     uint16_t pose_id;      /* 姿态编号, 第一阶段恒为 0 */
 
     float q2_actual;
@@ -733,8 +733,14 @@ void GimbalDataLogTask(void);
 
 ```c
 #include "data_logger.h"
-#include "main.h" /* HAL_GetTick */
+#include "main.h"
 ```
+
+> **回填（终审修复后）：** 时间戳原先取 `HAL_GetTick()`，实测其**恒为 0**（本工程 HAL 时基回调
+> 缺失，`.text.HAL_IncTick` 在 map 里被 `--gc-sections` 丢弃、零引用方）。已改用
+> `osKernelSysTick() * 1000U`（CMSIS-RTOS v1，频率 = `configTICK_RATE_HZ` = 1000）。
+> 若编译器报 `osKernelSysTick` 隐式声明，再补一行 `#include "cmsis_os.h"`；
+> 本工程开 `-Werror`，该问题不会静默溜过。
 
 - [ ] **Step 3: 在 `application/gimbal/gimbal.c` 末尾（`GimbalTask` 之后）加入胶水函数**
 
@@ -764,7 +770,8 @@ void GimbalDataLogTask(void)
         return;
     }
 
-    s.timestamp_us = HAL_GetTick() * 1000U;
+    /* 实测: 本工程 HAL 时基是坏的(HAL_GetTick 恒 0), 改用 FreeRTOS 那路 tick */
+    s.timestamp_us = osKernelSysTick() * 1000U;
     s.pose_id = DataLogger_GetPoseId();
 
     /* J2 = 达妙 DM4310 */
@@ -1236,6 +1243,14 @@ Expected: 打印版本号。当前本机**未安装**，所以这一步在台架
 **Files:** 无（纯验证）
 
 **前置：** 已完成 `py -3 -m pip install pyserial`（Task 5 Step 6）；固件已烧录（`build/ENGINEER.hex` 或 `.elf`）。
+
+> **回填（终审修复后必读）：** 本清单的 Step 4 与 Step 5 的 Expected 是在终审两条 Important 修复**之前**
+> 写下的，当时它们**必然失败**：
+> ① `timestamp_us` 取的是坏掉的 `HAL_GetTick()`，每行都是 0，Step 3 的"单调递增、步长 ≈10000"
+>    恒假；② USB 传输途中拔线会让 `tx_busy` 永久卡死，Step 5 的"重插后能重新收到数据"恒假
+>    （Step 4 的"脚本开始运行后能立刻收到数据"同理 —— 那 30 秒不读取已经让 `tx_busy` 卡住了）。
+> 两处已在终审修复轮中改掉。**因此上台架前必须重新 `rm -rf build && make` 并重新烧录**，
+> 否则你验证的是修之前的固件，而 Step 4/5 会以"固件坏了"的表象失败。
 
 - [ ] **Step 1: 不插 USB 线开机（安全测试 1）**
 

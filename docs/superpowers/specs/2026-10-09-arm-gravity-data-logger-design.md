@@ -11,7 +11,8 @@
 > 下的同名副本（后者不参与编译，改它不报错也不生效）；② `osThreadDef` 的栈参数单位是**字**不是字节，
 > 采集任务栈是 512 字 = 2048 B（不是设计时以为的 1024 B），堆随之由 15360 抬到 20480；
 > ③ 本工程全局定义了 `-DDISABLE_LOG_SYSTEM`，**所有日志都不输出**，设计里以"看打印"为判据的地方
-> 均已改。
+> 均已改；④ **本工程的 HAL 时基是坏的** —— `HAL_GetTick()` 恒返回 0（详见 §5 的第 1 列），
+> 时间戳改取 FreeRTOS 那路 tick。**这条是既存的全工程隐患，不在本功能范围内修**，详见 §5 的注。
 
 ---
 
@@ -102,7 +103,7 @@ J4–J6 编码器关节和 MIT 增益，本工程都没有接线。
 
 | # | 列名 | 含义 | 单位 | 本工程取值 |
 |---|---|---|---|---|
-| 1 | `timestamp_us` | 时间戳（字段名是微秒，实际分辨率 1 ms） | us | `HAL_GetTick() * 1000` |
+| 1 | `timestamp_us` | 时间戳（字段名是微秒，实际分辨率 1 ms） | us | `osKernelSysTick() * 1000` **实测** |
 | 2 | `pose_id` | 姿态编号 | — | 恒为 0（§2） |
 | 3 | `q2_actual` | J2 实际角度 | rad | `arm_4310_test->measure.angle` |
 | 4 | `q3_actual` | J3 实际角度 | rad | `arm_04_test->measure.angle` |
@@ -115,6 +116,20 @@ J4–J6 编码器关节和 MIT 增益，本工程都没有接线。
 | 11 | `dq2_des` | J2 目标速度 | rad/s | `arm_4310_test->smc.speed_ref` |
 | 12 | `dq3_des` | J3 目标速度 | rad/s | `arm_04_test->smc.speed_ref` |
 | 13 | `stable` | 是否静止 | — | 恒为 0（§2） |
+
+> **注（实现期实测，2026-10-09）：本工程的 HAL 时基是坏的，`HAL_GetTick()` 恒返回 0。**
+> `Src/stm32f4xx_hal_timebase_tim.c` 把 HAL 时基改成 TIM14 并开了 `TIM8_TRG_COM_TIM14_IRQn`，
+> 但该文件里**没有**那个会调 `HAL_IncTick()` 的回调（CubeMX 标准模板里本该有）；
+> TIM14 的溢出中断最终被 `bsp/tim/bsp_tim.c` 那份 `HAL_TIM_PeriodElapsedCallback` 接走，
+> 而它只转派注册过的 `tim_instance[]`，完全不碰 HAL。链接图上 `.text.HAL_IncTick`
+> 落在 `build/ENGINEER.map` 的 "Discarded input sections" 区段内，**全工程零引用方**。
+>
+> 因此本功能的第 1 列改取 FreeRTOS 那路 tick（`osKernelSysTick()`，频率 =
+> `configTICK_RATE_HZ` = 1000，该符号在 ELF 中本就存在）。
+>
+> **这是既存的全工程隐患，不在本功能范围内修**：全工程 HAL 驱动内部有 256 处 `HAL_GetTick`，
+> 恢复 `uwTick` 会一并改变所有 HAL 超时等待的行为（最要紧的是 `HAL_Delay` 会从当前的
+> "立即返回"变成"真的阻塞"）。是否修复应由用户在了解全部影响后单独决定。
 
 ### 4.1 `*_des` 为什么取 `smc.angle_ref` 而不是 `gimbal_cmd_recv.target_arm_angle[]`
 
@@ -427,7 +442,10 @@ void GimbalDataLogTask(void)
     if (!USBIsReady()) return;
 
     DataLoggerSample s;
-    s.timestamp_us = HAL_GetTick() * 1000U;
+    /* 实测: 本工程的 HAL 时基是坏的 —— 时基回调缺失, uwTick 全工程零调用者,
+     * HAL_GetTick() 恒返回 0. 改用 FreeRTOS 那路 tick(CMSIS-RTOS v1 的
+     * osKernelSysTick, 频率 = configTICK_RATE_HZ = 1000), 分辨率 1 ms */
+    s.timestamp_us = osKernelSysTick() * 1000U;
     s.pose_id      = DataLogger_GetPoseId();
 
     /* J2 = 达妙 DM4310 */
