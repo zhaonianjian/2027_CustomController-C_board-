@@ -127,6 +127,19 @@ void DataLogger_Push(const DataLoggerSample *s)
 
 void DataLogger_Drain(void)
 {
+    /* 在途传输的完成回调只在 dev_state == USBD_STATE_CONFIGURED 时才被派发
+     * (usbd_core.c 的 DataIn 派发点上有这道状态门). 若传输途中拔掉 USB, 回调
+     * 永远不会来, tx_busy 就永久卡在 1 —— 重插也救不回来, 因为 USB 层只复位
+     * 自己的 TxState(usbd_cdc.c 的 Init), 没有任何机制通知本模块.
+     * 症状是"重插后一行数据都收不到, 直到重启". 这里把"设备不再就绪"当作在途
+     * 传输失败的信号, 放掉在途标记让链路自愈.
+     * 只清 tx_busy, 不碰 tail —— tail 只允许完成回调(ISR 上下文)写.
+     * 代价: 重连后 slots[tail] 那一行陈旧数据会被重发一次, 换来链路不会永久静默 */
+    if (tx_busy != 0U && !USBIsReady())
+    {
+        tx_busy = 0U;
+    }
+
     /* 刻意不检查 enabled: 关闭采样后仍要把队列里已有数据排空 */
     if (tx_busy != 0U)
     {

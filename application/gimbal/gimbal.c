@@ -12,8 +12,9 @@
 #include "trajectory_planning.h"
 #include "host_communication.h"
 #include "data_logger.h"
-#include "main.h" /* HAL_GetTick */
+#include "main.h" /* 提供 HAL 头与引脚定义 */
 #include "bsp_usb.h"
+#include "cmsis_os.h"
 
 static DMMotorInstance *arm_4310_test; //测试电机
 static RSMotorInstance *arm_04_test;
@@ -206,7 +207,7 @@ void GimbalDataLogTask(void)
         return;
     }
 
-    s.timestamp_us = HAL_GetTick() * 1000U;
+    s.timestamp_us = osKernelSysTick() * 1000U;
     s.pose_id = DataLogger_GetPoseId();
 
     /* J2 = 达妙 DM4310 */
