@@ -1244,7 +1244,12 @@ Expected: 打印版本号。当前本机**未安装**，所以这一步在台架
 Expected:
 - **不死机**（不 HardFault）。判断方法：接调试器看是否停在 `HardFault_Handler`；或观察状态灯/蜂鸣器行为与平时一致。
 - 电机控制正常（云台能按指令动）。
-- 串口日志出现 `[freeRTOS] DataLog Task Start, free heap = <一个明显大于 0 的数>`。
+- **不发数据**（USB 未枚举，`USBIsReady()` 应为假，采集任务每周期直接返回）。
+  **这一条不能用「看日志」来判** —— `-DDISABLE_LOG_SYSTEM` 把 `LOGINFO` 编译成了空，
+  `StartDATALOGTASK` 里那句 `free heap` 一行都不会输出（见「验证手段的限制」，本任务 Step 4/6 同理）。
+  想验证它，靠 Step 2：**若插上线后 Step 2 收到的第一行就是实时数据、且速率约 100 Hz**，
+  就说明未插线期间确实没攒数据（否则会先冒出一批陈旧行再跟上）。
+  所以 **Step 1 的判据只有两条：不死机 + 控制正常**，其余交给 Step 2。
 
 若死机：`USBIsReady` 的门没起作用。回到 Task 1 Step 2 核对 `USBTransmit` 的守卫，以及 `GimbalDataLogTask` 开头的 `USBIsReady()` 判断。
 

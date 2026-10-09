@@ -10,5 +10,9 @@ build/
 # 数据采集输出(Task 6 生成的 CSV)
 gravity_data/
 
+# Python 字节码缓存(跑 tools/ 下的测试会生成)
+__pycache__/
+*.pyc
+
 # J-Link 用户本地调试配置
 *.jdebug.user
