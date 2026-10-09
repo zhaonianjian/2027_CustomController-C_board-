@@ -17,7 +17,7 @@
 /* 一条采样记录。字段与 CSV 的 13 列一一对应 */
 typedef struct
 {
-    uint32_t timestamp_us; /* 字段名是微秒, 实际分辨率 1ms (HAL_GetTick*1000) */
+    uint32_t timestamp_us; /* 字段名是微秒, 实际分辨率 1ms (osKernelSysTick*1000) */
     uint16_t pose_id;      /* 姿态编号, 第一阶段恒为 0 */
 
     float q2_actual;

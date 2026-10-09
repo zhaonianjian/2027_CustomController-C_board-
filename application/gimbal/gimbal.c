@@ -202,30 +202,33 @@ void GimbalDataLogTask(void)
 
     /* USB 未枚举完成时不采样: 否则环形缓冲会先攒满 70ms 陈旧数据,
      * 等主机连上再一次性倒出去 */
-    if (!USBIsReady())
+    if (USBIsReady())
     {
-        return;
+        s.timestamp_us = osKernelSysTick() * 1000U;
+        s.pose_id = DataLogger_GetPoseId();
+
+        /* J2 = 达妙 DM4310 */
+        s.q2_actual = arm_4310_test->measure.angle;
+        s.dq2_actual = arm_4310_test->measure.speed;
+        s.tau2_fb = arm_4310_test->measure.torque;
+        s.q2_des = arm_4310_test->smc.angle_ref;
+        s.dq2_des = arm_4310_test->smc.speed_ref;
+
+        /* J3 = 灵足 RS04 */
+        s.q3_actual = arm_04_test->measure.angle;
+        s.dq3_actual = arm_04_test->measure.speed;
+        s.tau3_fb = arm_04_test->measure.torque;
+        s.q3_des = arm_04_test->smc.angle_ref;
+        s.dq3_des = arm_04_test->smc.speed_ref;
+
+        s.stable = 0; /* 第一阶段不做静止判定 */
+
+        DataLogger_Push(&s);
     }
 
-    s.timestamp_us = osKernelSysTick() * 1000U;
-    s.pose_id = DataLogger_GetPoseId();
-
-    /* J2 = 达妙 DM4310 */
-    s.q2_actual = arm_4310_test->measure.angle;
-    s.dq2_actual = arm_4310_test->measure.speed;
-    s.tau2_fb = arm_4310_test->measure.torque;
-    s.q2_des = arm_4310_test->smc.angle_ref;
-    s.dq2_des = arm_4310_test->smc.speed_ref;
-
-    /* J3 = 灵足 RS04 */
-    s.q3_actual = arm_04_test->measure.angle;
-    s.dq3_actual = arm_04_test->measure.speed;
-    s.tau3_fb = arm_04_test->measure.torque;
-    s.q3_des = arm_04_test->smc.angle_ref;
-    s.dq3_des = arm_04_test->smc.speed_ref;
-
-    s.stable = 0; /* 第一阶段不做静止判定 */
-
-    DataLogger_Push(&s);
+    /* ! 这一句必须在 if 外面, 不要挪回去. 掉线期间任务走的是"不采样"那条路,
+     *   但 Drain 仍要执行 —— 它是把卡在 1 的 tx_busy 放掉的唯一机会
+     *   (见 data_logger.c 里 Drain 开头的自愈分支). 掉线时不执行, tx_busy
+     *   就永远清不掉, 重插后 Drain 会永久提前返回, 一行数据都发不出去 */
     DataLogger_Drain();
 }
