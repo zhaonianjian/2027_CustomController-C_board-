@@ -180,24 +180,19 @@ static void ForceFeedbackSet(uint8_t enable)
 void RobotCMDInit()
 {
     rc_data = RemoteControlInit(&huart3); // 修改为对应串口,注意如果是自研板dbus协议串口需选用添加了反相器的那个
-    // vision_recv_data = VisionInit(&huart1);         // 视觉通信串口
-    // host_recv_data = HostInit(&host_send_data); // 上位机通信，使用USB通信
-    // cus_ctrl_data = CustomControllerInit(&huart6);  // 自定义控制器
+
+    host_recv_data = HostInit(&host_send_data); // 上位机通信，使用USB通信
+
     /* USART1(4pin UART2) 改为接收 MT6701 编码器角度, 图传链路停用 */
     EncoderRecvUartInit(&huart1);
-    img_data = &img_data_stub; /* 图传/键鼠数据恒为 0, 键鼠分支不会触发 */
-    auto_motion = AutoActionInit(&traj); // 自动动作初始化
-    // pump_state = get_pump_state_ptr();            // 获取气泵状态指针
-    referee_data = UITaskInit(&huart6, &ui_data); // 裁判系统初始化,会同时初始化UI
 
-    // chassis_cmd_pub = PubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
-    // chassis_feed_sub = SubRegister("chassis_feed", sizeof(Chassis_Upload_Data_s));
+    img_data = &img_data_stub;           /* 图传/键鼠数据恒为 0, 键鼠分支不会触发 */
+    auto_motion = AutoActionInit(&traj); // 自动动作初始化
+
+    referee_data = UITaskInit(&huart6, &ui_data); // 裁判系统初始化,会同时初始化UI
 
     gimbal_cmd_pub = PubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
     gimbal_feed_sub = SubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
-
-    // shoot_cmd_pub = PubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
-    // shoot_feed_sub = SubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
 
     CANComm_Init_Config_s comm_conf = {
         .can_config = {
@@ -965,12 +960,11 @@ void RobotCMDTask()
     encode_angle[2] = enc_angles.angle_rad[2];
 
     static uint8_t B_flag = 0;
-    // BMI088Acquire(bmi088_test,&bmi088_data) ;
+
     // 从其他应用获取回传数据
     SubGetMessage(gimbal_feed_sub, (void *)&gimbal_fetch_data);
 
-    gimbal_fetch_data.feedback_arm_angle[2] = 0;//encode_angle[0];//这一行必须写在SubGetMessage后面 因为SubGetMessage这个动作是把gimbal.c里的 gimbal_feedback_data赋值到gimbal_fetch_data里
-    // SubGetMessage(chassis_feed_sub, (void *)&chassis_fetch_data);
+    gimbal_fetch_data.feedback_arm_angle[2] = 0; // encode_angle[0];这一行必须写在SubGetMessage后面 因为SubGetMessage这个动作是把gimbal.c里的 gimbal_feedback_data赋值到gimbal_fetch_data里
 
     /* 快速失效: update_flag 只表示"自上次 CANCommGet 后收到过新包".
      * daemon 判离线要 50 个 100Hz tick(约 500ms), 对握在手里的力反馈太慢,
@@ -985,10 +979,6 @@ void RobotCMDTask()
 
     MotorCmdDataInit(); // 电机控制数据初始化,等待电机反馈值
 
-    // 根据gimbal的反馈值计算云台和底盘正方向的夹角,不需要传参,通过static私有变量完成
-    // CalcOffsetAngle();
-
-    // CubicTrajectory_Update(&traj);
     if (slave_fetch_data.gimbal_motor_init_finish == 1)
     {
         master_cmd_data.gimbal_cmd = 1;
@@ -1000,9 +990,6 @@ void RobotCMDTask()
     // 根据遥控器左侧开关,确定当前使用的控制模式为遥控器调试还是键鼠
     if (switch_is_up(rc_data[TEMP].rc.switch_SB)) // 遥控器左侧开关状态为[上],键鼠和自定义控制器控制，添加上位机控制
     {
-        // CustomControllerSet();
-        // MouseKeySet();
-        // AutoActionHandler(); // 处理自动动作状态机
         master_cmd_data.remote_B_state = 0;
         B_flag = 1;
         Slave_AutoActionHandler();
@@ -1024,21 +1011,14 @@ void RobotCMDTask()
         master_cmd_data.remote_B_state = 2;
         memcpy(&master_cmd_data.target_gimbal_angle[1], &gimbal_fetch_data, 3 * sizeof(float)); // 更新从控板的控制数据,只更新前两个角度和电机初始化标志位
     }
-    // ChassisEventHandler();
-    //  if (robot_state != ROBOT_INIT)
+
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
-    // GrabberControlSet();
+
     ForceFeedbackSet((uint8_t)(switch_is_down(rc_data[TEMP].rc.switch_SB) &&
                                CANCommIsOnline(cmd_can_comm) &&
                                (slave_packet_age < FB_LINK_TIMEOUT) &&
                                slave_fetch_data.feedback_torque_valid &&
                                (robot_state == ROBOT_READY)));
-
-    // 设置视觉发送数据,还需增加加速度和角速度数据
-    // VisionSetFlag(chassis_fetch_data.enemy_color,chassis_fetch_data.bullet_speed)
-
-    // 先暂时放这，后续放入遥控器处理逻辑中
-    // HostControlSet();       // 处理上位机控制
 
     // MotorAngleLimit(); // 限幅目标角度
 
@@ -1051,9 +1031,6 @@ void RobotCMDTask()
 
     // 机械臂自动动作状态清0
     master_cmd_data.slave_arm_auto_action_state = 0;
-
-    // 更新返回自定义控制器的数据
-    // memcpy(img_data->RobotToController.data, gimbal_fetch_data.feedback_arm_angle, 12);
 }
 
 /**
