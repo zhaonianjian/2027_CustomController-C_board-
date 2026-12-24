@@ -171,6 +171,7 @@ typedef struct
     float chassis_rotate_wz;
     float target_arm_angle[8];
     float target_pos[7]; // 目标位姿
+    float arm_fb_torque[7];   /* 新增: 力反馈力矩, [0]=RS04 [1]=DM4310 */
     bool motor_init_finish;
     float img_yaw_set;
     float img_pitch_set;
@@ -250,17 +251,24 @@ typedef struct
     float vy;      // 横移方向速度
     float theta_z; // 参考旋转角度
     float wz;      // 旋转速度
-    float target_chassis_angle[5];
-    chassis_mode_e chassis_mode;
+    float target_gimbal_angle[5];
     /* 以上可打包发送给从板 */
 
     uint8_t event; // 按位进行发送
+    bool gimbal_cmd;
+    uint8_t remote_B_state; // 遥控器B键状态,上：0，中：1，下：2
+    uint8_t slave_arm_auto_action_state; 
+    bool if_SA_up;
 } Master_Cmd_Data_s;
 
 typedef struct
 {
+    float feedback_gimbal_angle[7];
     float feedback_chassis_angle[5];
+    float feedback_gimbal_torque[7]; /* [0] = 从板 J2 外部力矩残差, [1] = J3, N*m */
+    uint8_t feedback_torque_valid;   /* 1 = 上面两路残差有效 */
     uint8_t event; // 按位进行发送
+    bool gimbal_motor_init_finish;
 } Slave_Upload_Data_s;
 
 #pragma pack() // 开启字节对齐,结束前面的#pragma pack(1)

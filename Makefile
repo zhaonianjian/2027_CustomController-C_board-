@@ -128,6 +128,9 @@ modules/algorithm/user_lib.c \
 modules/algorithm/kinematics.c \
 modules/algorithm/trajectory_planning.c \
 modules/algorithm/smc.c \
+modules/algorithm/gravity_comp.c \
+modules/board_comm/encoder_recv.c \
+modules/board_comm/encoder_recv_uart.c \
 modules/bluetooth/HC05.c \
 modules/BMI088/bmi088.c \
 modules/data_logger/data_logger.c \
@@ -261,6 +264,7 @@ C_INCLUDES =  \
 -Ibsp/tim \
 -Ibsp \
 -Imodules/algorithm \
+-Imodules/board_comm \
 -Imodules/bluetooth \
 -Imodules/BMI088 \
 -Imodules/data_logger \
@@ -368,8 +372,9 @@ clean:
 #######################################
 # download directl without debugging
 #######################################
+# 先 reset halt: Flash 被擦空后芯片会在 HardFault 里死锁, 直接 halt 会让擦除算法超时
 download_dap:
-	openocd -f openocd_dap.cfg -c init -c halt -c "flash write_image erase $(BUILD_DIR)/$(TARGET).bin 0x08000000" -c reset -c shutdown
+	openocd -f openocd_dap.cfg -c init -c "reset halt" -c "flash write_image erase $(BUILD_DIR)/$(TARGET).bin 0x08000000" -c "reset run" -c shutdown
 download_jlink:
 	JLink -ExitOnError 1 -CommanderScript jlink_download.jlink
 

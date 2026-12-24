@@ -121,6 +121,21 @@ void SMCSetRef(SMCInstance *smc, float angle_ref, float speed_ref);
 void SMCSetIntegral(SMCInstance *smc, float Ki, float i_limit);
 
 /**
+ * @brief 单独设置滑模切换增益 Ks
+ *
+ * @note  常规整定不用这个接口 —— 一次给全的入口是 SMCInit.
+ *        它存在的意义是台架调试: 把 Ks 连同 Ki 一起压到 0, 控制律
+ *        tau = Ks*sat(s/phi) + i_term + ff_torque 就只剩 ff_torque 一项,
+ *        得到"纯重力补偿/自由拖动"的行为(位置环完全断开, 没有任何回中趋势).
+ *
+ * ! Ks=0 意味着完全没有位置反馈: 手臂只被前馈托着, 前馈算错就会朝错的方向
+ *   加速, 没有任何环节会把它拉回来. 只在受控的台架实验里这么用.
+ *
+ * @param Ks 切换增益, 0 = 断开位置反馈(只留前馈). 负值按 0 处理
+ */
+void SMCSetSwitchingGain(SMCInstance *smc, float Ks);
+
+/**
  * @brief 设置前馈力矩(重力补偿等),单位与输出量纲一致
  *
  * @note 这是"每周期写、不求值就沿用上一次"的语义, 和 angle_ref 不同:

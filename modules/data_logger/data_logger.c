@@ -8,10 +8,13 @@
  * 足以吸收 USB 主机端的抖动 */
 #define LOGGER_RING_SLOTS 8
 
-/* 单行上限. 最坏情况 134 字节(timestamp_us 10 + pose_id 5 + 10 个宽浮点
- * "-12.570000" 共 100 + stable 5 + 字面量 14[12 个逗号 + "\r\n"]), 160 有余量.
+/* 单行上限. 最坏情况 176 字节(timestamp_us 10 + pose_id 5 + 14 个宽浮点
+ * "-12.570000" 共 140 + 16 个逗号 + stable 3 + "\r\n" 2), 192 有余量.
+ * 14 个浮点 = 13 列基础上的 4 个新增列(tau2_ff/tau3_ff/i2_term/i3_term).
+ * ! 浮点按 10 字符算的是"本工程的合理量程"(角度/力矩 ±18 以内), 不是 %.6f 的
+ *   数学上界 —— 反馈若是 NaN 或失控的大数会超出该估算, 由下面的截断检查兜底.
  * 超过则整行丢弃 —— 宁可丢, 不发行数不对的残缺行 */
-#define LOGGER_LINE_SIZE 160
+#define LOGGER_LINE_SIZE 192
 
 /* 表头当作一条普通记录预装进第 0 槽, 不需要任何特判逻辑。
  * Python 侧本来就会跳过以 "timestamp_us," 开头的行并自己写表头,
@@ -21,6 +24,8 @@ static const char logger_header[] =
     "q2_actual,q3_actual,"
     "dq2_actual,dq3_actual,"
     "tau2_fb,tau3_fb,"
+    "tau2_ff,tau3_ff,"
+    "i2_term,i3_term,"
     "q2_des,q3_des,"
     "dq2_des,dq3_des,"
     "stable\r\n";
@@ -105,11 +110,14 @@ void DataLogger_Push(const DataLoggerSample *s)
     }
 
     len = snprintf(slots[head], LOGGER_LINE_SIZE,
-                   "%lu,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%u\r\n",
+                   "%lu,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,"
+                   "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%u\r\n",
                    (unsigned long)s->timestamp_us, (unsigned int)s->pose_id,
                    (double)s->q2_actual,  (double)s->q3_actual,
                    (double)s->dq2_actual, (double)s->dq3_actual,
                    (double)s->tau2_fb,    (double)s->tau3_fb,
+                   (double)s->tau2_ff,    (double)s->tau3_ff,
+                   (double)s->i2_term,    (double)s->i3_term,
                    (double)s->q2_des,     (double)s->q3_des,
                    (double)s->dq2_des,    (double)s->dq3_des,
                    (unsigned int)s->stable);

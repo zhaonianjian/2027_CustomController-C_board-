@@ -24,6 +24,7 @@ typedef struct usart_ins
 {
     uint8_t recv_buff[USART_RXBUFF_LIMIT]; // 预先定义的最大buff大小,如果太小请修改USART_RXBUFF_LIMIT
     uint8_t recv_buff_size;                // 模块接收一包数据的大小
+    uint16_t recv_len;                     // 本次 DMA/IDLE 中断实际收到的字节数(流式协议用)
     UART_HandleTypeDef *usart_handle;      // 实例对应的usart_handle
     void (*usart_module_callback)(struct usart_ins *); // 解析收到的数据的回调函数
     void *id;                              // 拥有usart实例的模块地址

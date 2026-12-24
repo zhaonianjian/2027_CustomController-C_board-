@@ -18,6 +18,8 @@
 #include "auto_action.h"
 #include "rm_referee.h"
 #include "referee_task.h"
+#include "encoder_recv_uart.h"
+#include "encoder_recv.h"
 #include "kinematics.h"
 #include "trajectory_planning.h"
 // bsp
@@ -50,15 +52,8 @@ static Publisher_t *gimbal_cmd_pub;                                      // 云�
 static Subscriber_t *gimbal_feed_sub;                                    // 云台反馈信息订阅者
 static Gimbal_Ctrl_Cmd_s gimbal_cmd_send;                                // 传递给云台的控制信息
 static Gimbal_Upload_Data_s gimbal_fetch_data;                           // 从云台获取的反馈信息
-static float offset_arm_angle[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}; // 机械臂电机零位偏差角度
-static float IK_target_angle[6];                                         // 逆解关节角度
-static float IK_target_pos[6] = {0.4f, 0.0f, 0.2f, 0.0f, 0.0f, 0.0f};    // 末端目标位姿
-static float FK_current_pos[3];                                          // 正解末端位姿
-static float actuator_pitch;
-static float actuator_roll;
-static float elbow = 1.0f;              // 机械臂肘部方向，1为正，-1为负
-static float direct = 1.0f;             // 矿槽方向，1为左，-1为右
-static AutoActionInstance *auto_motion; // 自动动作实例
+static float offset_arm_angle[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}; // 机械臂电机零位偏差角度;
+static AutoActionInstance *auto_motion;                                  // 自动动作实例
 
 /* 发射(无用) */
 static Publisher_t *shoot_cmd_pub;           // 发射控制消息发布者
@@ -70,17 +65,17 @@ static Shoot_Upload_Data_s shoot_fetch_data; // 从发射获取的反馈信息
 static CANCommInstance *cmd_can_comm;        // 双板can通信实例
 static Master_Cmd_Data_s master_cmd_data;    // 主控板发送给从控板的数据
 static Slave_Upload_Data_s slave_fetch_data; // 从控板发送给主控板的数据
+static uint16_t slave_packet_age;            // 距上次收到从板新包的周期数(200Hz)
 
 /* 图传链路和裁判系统数据 */
 static ImgTrans_info_t *img_data;          // 图传链路数据,包含键鼠数据和自定义控制器数据
+static ImgTrans_info_t img_data_stub;      // 图传停用后的全零占位,保证键鼠分支安全访问
 static referee_info_t *referee_data;       // 用于获取裁判系统的数据
 static Referee_Interactive_info_t ui_data; // UI数据，将底盘中的数据传入此结构体的对应变量中，UI会自动检测是否变化，对应显示UI
 
 /* 状态&标志位 */
-static Robot_Status_e robot_state;         // 机器人整体状态
-static uint8_t gimbal_motor_init_flag[8];  // 机械臂电机初始化标志
-static uint8_t chassis_motor_init_flag[5]; // 抬升小臂电机初始化标志
-// static motor_delta_angle_t motor_delta_angle;
+static Robot_Status_e robot_state;        // 机器人整体状态
+static uint8_t gimbal_motor_init_flag[8]; // 机械臂电机初始化标志
 static uint8_t *pump_state;
 static uint8_t grabber_action = 2; // 0-不运动 1-闭合 2-张开
 
@@ -94,6 +89,91 @@ static uint8_t user_state; // 用户状态,按位赋值
 /* 私有函数声明 */
 static void MouseKeySet();
 
+static float encode_angle[3];
+
+/* ===================== 力反馈 ===================== */
+#define FB_ENABLE 1
+#define FB_GAIN 0.20f       /* 先 0.1 试方向, 确认后逐步加到 0.3 */
+#define FB_DEADBAND 0.50f   /* N*m, 盖住关节摩擦 + 模型残差 */
+#define FB_LIMIT 1.0f       /* N*m, 调试期先小, 稳定后到 1.5 */
+#define FB_LPF_ALPHA 0.20f  /* 200Hz 一阶低通, 约 7Hz */
+#define FB_SLEW 20.0f       /* N*m/s, 进入/退出/突变限速 */
+#define FB_DT 0.005f        /* RobotCMDTask 周期 */
+#define FB_LINK_TIMEOUT 12u /* 12 * 5ms = 60ms 收不到新包就撤力 */
+
+/* [0] = RS04  <-> 从板 J2 (从板 master_target_sign[1] = -1)
+ * [1] = DM4310 <-> 从板 J3 (从板 master_target_sign[2] = +1)
+ * 理论符号来自虚功 tau_master = sign * tau_slave, 再乘 -1 把
+ * "环境力矩"翻成"电机需要感受的力矩". 实测若相反就翻对应项. */
+static const float fb_sign[2] = {+1.0f, -1.0f};
+
+static float fb_lpf[2];
+static float fb_out[2];
+
+static float FBClamp(float v, float lo, float hi)
+{
+    if (v < lo)
+        return lo;
+    if (v > hi)
+        return hi;
+    return v;
+}
+
+static float FBDeadband(float v, float db)
+{
+    if (v > db)
+        return v - db;
+    if (v < -db)
+        return v + db;
+    return 0.0f;
+}
+
+static float FBSlew(float cur, float target, float max_step)
+{
+    float d = target - cur;
+    if (d > max_step)
+        d = max_step;
+    if (d < -max_step)
+        d = -max_step;
+    return cur + d;
+}
+
+static void ForceFeedbackSet(uint8_t enable)
+{
+    float target[2] = {0.0f, 0.0f};
+
+    if (!FB_ENABLE || !enable)
+    {
+        fb_lpf[0] = 0.0f;
+        fb_lpf[1] = 0.0f;
+
+        /* 电机已经停了就直接清零; 仍在 ENABLE 则按斜坡退回, 避免力矩阶跃 */
+        if (robot_state != ROBOT_READY)
+        {
+            fb_out[0] = 0.0f;
+            fb_out[1] = 0.0f;
+        }
+    }
+    else
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            float r = slave_fetch_data.feedback_gimbal_torque[i];
+            r = FBDeadband(r, FB_DEADBAND);
+            fb_lpf[i] += FB_LPF_ALPHA * (r - fb_lpf[i]);
+            target[i] = FBClamp(fb_sign[i] * FB_GAIN * fb_lpf[i],
+                                -FB_LIMIT, FB_LIMIT);
+        }
+    }
+
+    for (int i = 0; i < 2; i++)
+        fb_out[i] = FBSlew(fb_out[i], target[i], FB_SLEW * FB_DT);
+
+    /* 索引必须和主板 Gimbal_Ctrl_Cmd_s / gimbal 内部约定一致 */
+    gimbal_cmd_send.arm_fb_torque[0] = fb_out[0]; /* RS04 */
+    gimbal_cmd_send.arm_fb_torque[1] = fb_out[1]; /* DM4310 */
+}
+
 // BMI088Instance *bmi088_test; // 云台IMU
 // BMI088_Data_t bmi088_data;
 
@@ -103,7 +183,9 @@ void RobotCMDInit()
     // vision_recv_data = VisionInit(&huart1);         // 视觉通信串口
     // host_recv_data = HostInit(&host_send_data); // 上位机通信，使用USB通信
     // cus_ctrl_data = CustomControllerInit(&huart6);  // 自定义控制器
-    img_data = ImgTransInit(&huart1);    // 图传链路数据
+    /* USART1(4pin UART2) 改为接收 MT6701 编码器角度, 图传链路停用 */
+    EncoderRecvUartInit(&huart1);
+    img_data = &img_data_stub; /* 图传/键鼠数据恒为 0, 键鼠分支不会触发 */
     auto_motion = AutoActionInit(&traj); // 自动动作初始化
     // pump_state = get_pump_state_ptr();            // 获取气泵状态指针
     referee_data = UITaskInit(&huart6, &ui_data); // 裁判系统初始化,会同时初始化UI
@@ -120,8 +202,8 @@ void RobotCMDInit()
     CANComm_Init_Config_s comm_conf = {
         .can_config = {
             .can_handle = &hcan1, // 后面改成can2
-            .tx_id = 0x311,
-            .rx_id = 0x312,
+            .tx_id = 0x312,
+            .rx_id = 0x311,
             .IDE = CAN_ID_STD,
         },
         .recv_data_len = sizeof(Slave_Upload_Data_s), // 接收数据长度
@@ -262,139 +344,141 @@ static void ImgControlSet()
  */
 static void RemoteControlSet()
 {
-    chassis_cmd_send.chassis_mode = CHASSIS_MODE_ENABLE;
-    // 控制底盘和云台运行模式,云台待添加,云台是否始终使用IMU数据?
-    if (switch_is_down(rc_data[TEMP].rc.switch_SB)) // 左侧开关状态[下],控制底盘
-    {
-        if (switch_is_down(rc_data[TEMP].rc.switch_SC))
-        {
-            // 底盘参数
-            chassis_cmd_send.vx = 10.0f * (float)rc_data[TEMP].rc.rocker_l_; // _水平方向
-            chassis_cmd_send.vy = 10.0f * (float)rc_data[TEMP].rc.rocker_l1; // 1竖直方向
-            // chassis_cmd_send.theta_z -= 0.0007f * (float)rc_data[TEMP].rc.rocker_r_;    // 旋转方向
-            chassis_cmd_send.wz = 1.5f * (float)rc_data[TEMP].rc.rocker_r_; // 旋转速度
+    // chassis_cmd_send.chassis_mode = CHASSIS_MODE_ENABLE;
+    // // 控制底盘和云台运行模式,云台待添加,云台是否始终使用IMU数据?
+    // if (switch_is_down(rc_data[TEMP].rc.switch_SB)) // 左侧开关状态[下],控制底盘
+    // {
+    //     if (switch_is_down(rc_data[TEMP].rc.switch_SC))
+    //     {
+    //         // 底盘参数
+    //         chassis_cmd_send.vx = 10.0f * (float)rc_data[TEMP].rc.rocker_l_; // _水平方向
+    //         chassis_cmd_send.vy = 10.0f * (float)rc_data[TEMP].rc.rocker_l1; // 1竖直方向
+    //         // chassis_cmd_send.theta_z -= 0.0007f * (float)rc_data[TEMP].rc.rocker_r_;    // 旋转方向
+    //         chassis_cmd_send.wz = 1.5f * (float)rc_data[TEMP].rc.rocker_r_; // 旋转速度
 
-            chassis_cmd_send.target_chassis_angle[4] += 0.00003f * (float)rc_data[TEMP].rc.rocker_r1;
-        }
-        else if (switch_is_mid(rc_data[TEMP].rc.switch_SC))
-        {
-            chassis_cmd_send.target_chassis_angle[0] += 0.00005f * (float)rc_data[TEMP].rc.rocker_r1; // 摇臂电机目标角度
-            chassis_cmd_send.target_chassis_angle[1] -= 0.00005f * (float)rc_data[TEMP].rc.rocker_r1; // 摇臂电机目标角度
+    //         chassis_cmd_send.target_chassis_angle[4] += 0.00003f * (float)rc_data[TEMP].rc.rocker_r1;
+    //     }
+    //     else if (switch_is_mid(rc_data[TEMP].rc.switch_SC))
+    //     {
+    //         chassis_cmd_send.target_chassis_angle[0] += 0.00005f * (float)rc_data[TEMP].rc.rocker_r1; // 摇臂电机目标角度
+    //         chassis_cmd_send.target_chassis_angle[1] -= 0.00005f * (float)rc_data[TEMP].rc.rocker_r1; // 摇臂电机目标角度
 
-            chassis_cmd_send.target_chassis_angle[2] += 0.00001f * (float)rc_data[TEMP].rc.rocker_l1; // 后腿电机目标角度
-            chassis_cmd_send.target_chassis_angle[3] -= 0.00001f * (float)rc_data[TEMP].rc.rocker_l1; // 后腿电机目标角度
+    //         chassis_cmd_send.target_chassis_angle[2] += 0.00001f * (float)rc_data[TEMP].rc.rocker_l1; // 后腿电机目标角度
+    //         chassis_cmd_send.target_chassis_angle[3] -= 0.00001f * (float)rc_data[TEMP].rc.rocker_l1; // 后腿电机目标角度
 
-            chassis_cmd_send.vx = 5.0f * (float)rc_data[TEMP].rc.rocker_r_; // _水平方向
-            chassis_cmd_send.vy = 5.0f * (float)rc_data[TEMP].rc.rocker_l_; // 1竖直方向
+    //         chassis_cmd_send.vx = 5.0f * (float)rc_data[TEMP].rc.rocker_r_; // _水平方向
+    //         chassis_cmd_send.vy = 5.0f * (float)rc_data[TEMP].rc.rocker_l_; // 1竖直方向
 
-            if (switch_is_down(rc_data[TEMP].rc.switch_SD))
-                master_cmd_data.event |= START_TRACK; // 启动履带事件
-            else
-                master_cmd_data.event &= ~START_TRACK; // 停止履带事件
-        }
-        else if (switch_is_up(rc_data[TEMP].rc.switch_SC))
-        {
-            if (switch_is_up(rc_data[TEMP].rc.switch_SD))
-                chassis_cmd_send.chassis_mode = CHASSIS_MODE_FOLLOW;
-            else
-                chassis_cmd_send.chassis_mode = CHASSIS_MODE_ROTATE;
+    //         if (switch_is_down(rc_data[TEMP].rc.switch_SD))
+    //             master_cmd_data.event |= START_TRACK; // 启动履带事件
+    //         else
+    //             master_cmd_data.event &= ~START_TRACK; // 停止履带事件
+    //     }
+    //     else if (switch_is_up(rc_data[TEMP].rc.switch_SC))
+    //     {
+    //         if (switch_is_up(rc_data[TEMP].rc.switch_SD))
+    //             chassis_cmd_send.chassis_mode = CHASSIS_MODE_FOLLOW;
+    //         else
+    //             chassis_cmd_send.chassis_mode = CHASSIS_MODE_ROTATE;
 
-            chassis_cmd_send.vx = 5.0f * (float)rc_data[TEMP].rc.rocker_l_; // _水平方向
-            chassis_cmd_send.vy = 5.0f * (float)rc_data[TEMP].rc.rocker_l1; // 1竖直方向
-            chassis_cmd_send.target_chassis_angle[4] -= 0.00003f * (float)rc_data[TEMP].rc.rocker_r_;
-        }
-    }
-    else if (switch_is_mid(rc_data[TEMP].rc.switch_SB)) // 左侧开关状态[中],控制云台机械臂
-    {
-        // direct = switch_is_down(rc_data[TEMP].rc.switch_SD) ? 1.0f : -1.0f; // 矿槽方向,左侧开关状态[下]为左槽,上为右槽
-        if (switch_is_down(rc_data[TEMP].rc.switch_SC))
-        { // 遥控器直接控制电机角度
-            gimbal_cmd_send.target_arm_angle[0] -= 0.00001f * (float)rc_data[TEMP].rc.rocker_l_;
+    //         chassis_cmd_send.vx = 5.0f * (float)rc_data[TEMP].rc.rocker_l_; // _水平方向
+    //         chassis_cmd_send.vy = 5.0f * (float)rc_data[TEMP].rc.rocker_l1; // 1竖直方向
+    //         chassis_cmd_send.target_chassis_angle[4] -= 0.00003f * (float)rc_data[TEMP].rc.rocker_r_;
+    //     }
+    // }
+    // else if (switch_is_mid(rc_data[TEMP].rc.switch_SB)) // 左侧开关状态[中],控制云台机械臂
+    // {
+    //     // direct = switch_is_down(rc_data[TEMP].rc.switch_SD) ? 1.0f : -1.0f; // 矿槽方向,左侧开关状态[下]为左槽,上为右槽
+    //     if (switch_is_down(rc_data[TEMP].rc.switch_SC))
+    //     { // 遥控器直接控制电机角度
+    //         gimbal_cmd_send.target_arm_angle[0] -= 0.00001f * (float)rc_data[TEMP].rc.rocker_l_;
 
-            gimbal_cmd_send.target_arm_angle[7] -= 0.00001f * (float)rc_data[TEMP].rc.rocker_l1;
+    //         gimbal_cmd_send.target_arm_angle[7] -= 0.00001f * (float)rc_data[TEMP].rc.rocker_l1;
 
-            gimbal_cmd_send.target_arm_angle[2] -= 0.00002f * (float)rc_data[TEMP].rc.rocker_r1;
+    //         gimbal_cmd_send.target_arm_angle[2] -= 0.00002f * (float)rc_data[TEMP].rc.rocker_r1;
 
-            ImgControlSet();
-        }
-        else if (switch_is_mid(rc_data[TEMP].rc.switch_SC))
-        { // 末端仅使用直接控制
-            // actuator_pitch += 0.001f * (float)rc_data[TEMP].rc.rocker_r1; // 单位为度
-            // Math_Constrain(&actuator_pitch, 0.0f, 100.0f);
-            // actuator_roll += 0.001f * (float)rc_data[TEMP].rc.rocker_r_;
-            // Math_Constrain(&actuator_roll, -180.0f, 180.0f);
+    //         ImgControlSet();
+    //     }
+    //     else if (switch_is_mid(rc_data[TEMP].rc.switch_SC))
+    //     { // 末端仅使用直接控制
+    //         // actuator_pitch += 0.001f * (float)rc_data[TEMP].rc.rocker_r1; // 单位为度
+    //         // Math_Constrain(&actuator_pitch, 0.0f, 100.0f);
+    //         // actuator_roll += 0.001f * (float)rc_data[TEMP].rc.rocker_r_;
+    //         // Math_Constrain(&actuator_roll, -180.0f, 180.0f);
 
-            gimbal_cmd_send.target_arm_angle[3] += 0.00002f * (float)rc_data[TEMP].rc.rocker_r1;
-            gimbal_cmd_send.target_arm_angle[4] += 0.00002f * (float)rc_data[TEMP].rc.rocker_r_;
-            gimbal_cmd_send.target_arm_angle[5] += 0.00002f * (float)rc_data[TEMP].rc.rocker_l1;
-            gimbal_cmd_send.target_arm_angle[6] = (float)rc_data[TEMP].rc.rocker_l_; //+= 0.0006f * (float)rc_data[TEMP].rc.rocker_l_;
+    //         gimbal_cmd_send.target_arm_angle[3] += 0.00002f * (float)rc_data[TEMP].rc.rocker_r1;
+    //         gimbal_cmd_send.target_arm_angle[4] += 0.00002f * (float)rc_data[TEMP].rc.rocker_r_;
+    //         gimbal_cmd_send.target_arm_angle[5] += 0.00002f * (float)rc_data[TEMP].rc.rocker_l1;
+    //         gimbal_cmd_send.target_arm_angle[6] = (float)rc_data[TEMP].rc.rocker_l_; //+= 0.0006f * (float)rc_data[TEMP].rc.rocker_l_;
 
-            if (switch_is_down(rc_data[TEMP].rc.switch_SD) && (user_state & 0b001))
-            { // 开夹爪
-                grabber_action = 2;
-            }
-            else if (switch_is_up(rc_data[TEMP].rc.switch_SD) && !(user_state & 0b001))
-            { // 关夹爪
-                grabber_action = 1;
-            }
+    //         if (switch_is_down(rc_data[TEMP].rc.switch_SD) && (user_state & 0b001))
+    //         { // 开夹爪
+    //             grabber_action = 2;
+    //         }
+    //         else if (switch_is_up(rc_data[TEMP].rc.switch_SD) && !(user_state & 0b001))
+    //         { // 关夹爪
+    //             grabber_action = 1;
+    //         }
 
-            // IK_target_pos[4] -= 0.0001f * (float)rc_data[TEMP].rc.rocker_r1;
-            // IK_target_pos[5] += 0.0001f * (float)rc_data[TEMP].rc.rocker_r_;
+    //         // IK_target_pos[4] -= 0.0001f * (float)rc_data[TEMP].rc.rocker_r1;
+    //         // IK_target_pos[5] += 0.0001f * (float)rc_data[TEMP].rc.rocker_r_;
 
-            // Math_Constrain(&IK_target_pos[4], -1.57f, 1.57f);
-            // Math_Constrain(&IK_target_pos[5], -1.57f, 1.57f);
+    //         // Math_Constrain(&IK_target_pos[4], -1.57f, 1.57f);
+    //         // Math_Constrain(&IK_target_pos[5], -1.57f, 1.57f);
 
-            // if (!ResolveInverseKinematics(IK_target_pos, IK_target_angle, elbow, direct))
-            // {   // 若不可解，则退回遥控器的输入控制量
-            //     IK_target_pos[4] += 0.0001f * (float)rc_data[TEMP].rc.rocker_l1;
-            //     IK_target_pos[5] -= 0.0001f * (float)rc_data[TEMP].rc.rocker_l_;
-            // }
+    //         // if (!ResolveInverseKinematics(IK_target_pos, IK_target_angle, elbow, direct))
+    //         // {   // 若不可解，则退回遥控器的输入控制量
+    //         //     IK_target_pos[4] += 0.0001f * (float)rc_data[TEMP].rc.rocker_l1;
+    //         //     IK_target_pos[5] -= 0.0001f * (float)rc_data[TEMP].rc.rocker_l_;
+    //         // }
 
-            // // 从关节空间变换到驱动器空间
-            // gimbal_cmd_send.target_arm_angle[0] = offset_arm_angle[0] + (IK_target_angle[0] * 25226.28f);
-            // gimbal_cmd_send.target_arm_angle[1] = offset_arm_angle[1] - (IK_target_angle[1] * 12.66f);
-            // gimbal_cmd_send.target_arm_angle[2] = offset_arm_angle[2] - IK_target_angle[2];
-            // gimbal_cmd_send.target_arm_angle[3] = offset_arm_angle[3] + IK_target_angle[3];
-            // gimbal_cmd_send.target_arm_angle[4] = offset_arm_angle[4] + IK_target_angle[4];
-            // gimbal_cmd_send.target_arm_angle[5] = offset_arm_angle[5] - IK_target_angle[5] * 4125.30f;
-        }
-        else if (switch_is_up(rc_data[TEMP].rc.switch_SC))
-        {
-            // 图传舵机控制
-            gimbal_cmd_send.img_pitch_set += 0.000001f * (float)rc_data[TEMP].rc.rocker_l1;
-            gimbal_cmd_send.img_yaw_set -= 0.000001f * (float)rc_data[TEMP].rc.rocker_l_;
+    //         // // 从关节空间变换到驱动器空间
+    //         // gimbal_cmd_send.target_arm_angle[0] = offset_arm_angle[0] + (IK_target_angle[0] * 25226.28f);
+    //         // gimbal_cmd_send.target_arm_angle[1] = offset_arm_angle[1] - (IK_target_angle[1] * 12.66f);
+    //         // gimbal_cmd_send.target_arm_angle[2] = offset_arm_angle[2] - IK_target_angle[2];
+    //         // gimbal_cmd_send.target_arm_angle[3] = offset_arm_angle[3] + IK_target_angle[3];
+    //         // gimbal_cmd_send.target_arm_angle[4] = offset_arm_angle[4] + IK_target_angle[4];
+    //         // gimbal_cmd_send.target_arm_angle[5] = offset_arm_angle[5] - IK_target_angle[5] * 4125.30f;
+    //     }
+    //     else if (switch_is_up(rc_data[TEMP].rc.switch_SC))
+    //     {
+    //         // 图传舵机控制
+    //         gimbal_cmd_send.img_pitch_set += 0.000001f * (float)rc_data[TEMP].rc.rocker_l1;
+    //         gimbal_cmd_send.img_yaw_set -= 0.000001f * (float)rc_data[TEMP].rc.rocker_l_;
 
-            // 使用IK控制
-            // IK_target_pos[0] += 0.000004f * (float)rc_data[TEMP].rc.rocker_l1;
-            // IK_target_pos[1] -= 0.000004f * (float)rc_data[TEMP].rc.rocker_l_;
-            // IK_target_pos[2] += 0.000004f * (float)rc_data[TEMP].rc.rocker_r1;
-            // IK_target_pos[3] -= 0.0001f * (float)rc_data[TEMP].rc.rocker_r_;
+    // 使用IK控制
+    // IK_target_pos[0] += 0.000004f * (float)rc_data[TEMP].rc.rocker_l1;
+    // IK_target_pos[1] -= 0.000004f * (float)rc_data[TEMP].rc.rocker_l_;
+    // IK_target_pos[2] += 0.000004f * (float)rc_data[TEMP].rc.rocker_r1;
+    // IK_target_pos[3] -= 0.0001f * (float)rc_data[TEMP].rc.rocker_r_;
 
-            // Math_Constrain(&IK_target_pos[0], -0.71f, 0.71f);
-            // Math_Constrain(&IK_target_pos[1], -0.71f, 0.71f);
-            // Math_Constrain(&IK_target_pos[2], 0.0f, 0.69f);
-            // Math_Constrain(&IK_target_pos[3], -2.09f, 2.09f);
+    // Math_Constrain(&IK_target_pos[0], -0.71f, 0.71f);
+    // Math_Constrain(&IK_target_pos[1], -0.71f, 0.71f);
+    // Math_Constrain(&IK_target_pos[2], 0.0f, 0.69f);
+    // Math_Constrain(&IK_target_pos[3], -2.09f, 2.09f);
 
-            // if (!ResolveInverseKinematics(IK_target_pos, IK_target_angle, elbow, direct))
-            // {   // 若不可解，则退回遥控器的输入控制量
-            //     IK_target_pos[0] -= 0.000004f * (float)rc_data[TEMP].rc.rocker_l1;
-            //     IK_target_pos[1] += 0.000004f * (float)rc_data[TEMP].rc.rocker_l_;
-            //     IK_target_pos[2] -= 0.000004f * (float)rc_data[TEMP].rc.rocker_r1;
-            //     IK_target_pos[3] += 0.0001f * (float)rc_data[TEMP].rc.rocker_r_;
-            //     return;
-            // }
+    // if (!ResolveInverseKinematics(IK_target_pos, IK_target_angle, elbow, direct))
+    // {   // 若不可解，则退回遥控器的输入控制量
+    //     IK_target_pos[0] -= 0.000004f * (float)rc_data[TEMP].rc.rocker_l1;
+    //     IK_target_pos[1] += 0.000004f * (float)rc_data[TEMP].rc.rocker_l_;
+    //     IK_target_pos[2] -= 0.000004f * (float)rc_data[TEMP].rc.rocker_r1;
+    //     IK_target_pos[3] += 0.0001f * (float)rc_data[TEMP].rc.rocker_r_;
+    //     return;
+    // }
 
-            // // 从关节空间变换到驱动器空间
-            // gimbal_cmd_send.target_arm_angle[0] = offset_arm_angle[0] + (IK_target_angle[0] * 25226.28f);
-            // gimbal_cmd_send.target_arm_angle[1] = offset_arm_angle[1] - (IK_target_angle[1] * 12.66f);
-            // gimbal_cmd_send.target_arm_angle[2] = offset_arm_angle[2] - IK_target_angle[2];
-            // gimbal_cmd_send.target_arm_angle[3] = offset_arm_angle[3] + IK_target_angle[3];
-            // gimbal_cmd_send.target_arm_angle[4] = offset_arm_angle[4] + IK_target_angle[4];
-            // gimbal_cmd_send.target_arm_angle[5] = offset_arm_angle[5] - IK_target_angle[5] * 4125.30f;
-            // ImgControlSet();
-        }
-    }
+    // // 从关节空间变换到驱动器空间
+    // gimbal_cmd_send.target_arm_angle[0] = offset_arm_angle[0] + (IK_target_angle[0] * 25226.28f);
+    // gimbal_cmd_send.target_arm_angle[1] = offset_arm_angle[1] - (IK_target_angle[1] * 12.66f);
+    // gimbal_cmd_send.target_arm_angle[2] = offset_arm_angle[2] - IK_target_angle[2];
+    // gimbal_cmd_send.target_arm_angle[3] = offset_arm_angle[3] + IK_target_angle[3];
+    // gimbal_cmd_send.target_arm_angle[4] = offset_arm_angle[4] + IK_target_angle[4];
+    // gimbal_cmd_send.target_arm_angle[5] = offset_arm_angle[5] - IK_target_angle[5] * 4125.30f;
+    // ImgControlSet();
+
+    master_cmd_data.target_gimbal_angle[1] += 0.00001f * (float)rc_data[TEMP].rc.rocker_l1;
+    master_cmd_data.target_gimbal_angle[2] += 0.00001f * (float)rc_data[TEMP].rc.rocker_r1;
 }
+//}
 
 static float controller_data[6];
 /**
@@ -540,6 +624,7 @@ static void EmergencyHandler()
             // shoot_cmd_send.shoot_mode = SHOOT_OFF;
             // shoot_cmd_send.friction_mode = FRICTION_OFF;
             // shoot_cmd_send.load_mode = LOAD_STOP;
+            master_cmd_data.if_SA_up = 0;
             LOGERROR("[CMD] emergency stop!");
         }
         else
@@ -548,6 +633,7 @@ static void EmergencyHandler()
             // chassis_cmd_send.chassis_mode = CHASSIS_MODE_ENABLE;
             gimbal_cmd_send.gimbal_mode = GIMBAL_MODE_ENABLE;
             // shoot_cmd_send.shoot_mode = SHOOT_ON;
+            master_cmd_data.if_SA_up = 1;
             LOGINFO("[CMD] reinstate, robot ready");
         }
 
@@ -555,11 +641,11 @@ static void EmergencyHandler()
         if (gimbal_cmd_send.gimbal_mode == GIMBAL_MODE_STOP)
         {
             memcpy(gimbal_cmd_send.target_arm_angle, gimbal_fetch_data.feedback_arm_angle, sizeof(gimbal_cmd_send.target_arm_angle));
-            if (user_state & 0b00100)
-            {
-                img_data->key_count[SINGLE][9]++;
-                user_state &= ~0b00100;
-            }
+            // if (user_state & 0b00100)
+            // {
+            //     img_data->key_count[SINGLE][9]++;
+            //     user_state &= ~0b00100;
+            // }
         }
         // if (chassis_cmd_send.chassis_mode == CHASSIS_MODE_STOP)
         // {
@@ -571,11 +657,11 @@ static void EmergencyHandler()
         gimbal_cmd_send.gimbal_mode = GIMBAL_MODE_STOP;
         // chassis_cmd_send.chassis_mode = CHASSIS_MODE_STOP;
 
-        if (user_state & 0b00100)
-        {
-            img_data->key_count[SINGLE][9]++;
-            user_state &= ~0b00100;
-        }
+        // if (user_state & 0b00100)
+        // {
+        //     img_data->key_count[SINGLE][9]++;
+        //     user_state &= ~0b00100;
+        // }
     }
 
     // /* 机器人死亡处理 */
@@ -664,7 +750,17 @@ static void AutoActionEventTransfer()
         }
     }
 }
-
+static void Slave_AutoActionHandler()
+{
+    if (rc_data[TEMP].rc.rocker_r1 > 600)
+    {
+        master_cmd_data.slave_arm_auto_action_state = 1;
+    }
+    if (rc_data[TEMP].rc.rocker_r1 < -600)
+    {
+        master_cmd_data.slave_arm_auto_action_state = 2;
+    }
+}
 /**
  * @brief  自动动作处理函数
  *
@@ -805,14 +901,12 @@ static void MotorCmdDataInit()
     {                                         // 三方若未初始化完成, 继续进行初始化
         uint8_t isALLone = 0;
         // 检测电机是否有回传数据，若有，则赋电机初值，并置位初始化标志
-        for (uint8_t i = 0; i < 7; i++)
+        for (uint8_t i = 0; i < 2; i++)
         {
             if (gimbal_fetch_data.feedback_arm_angle[i])
             {
                 gimbal_motor_init_flag[i] = 1;                                                 // 收到反馈值，初始化标志置1
                 gimbal_cmd_send.target_arm_angle[i] = gimbal_fetch_data.feedback_arm_angle[i]; // 同时将目标角度赋当前值为初始值
-                if ((i == 1) || (i == 6))                                                      // 06_1和4005_6电机
-                    offset_arm_angle[i] = gimbal_fetch_data.feedback_arm_angle[i];             // 机械臂电机零位偏差角度
             }
             isALLone += gimbal_motor_init_flag[i]; // 累加各个标志位的值
         }
@@ -826,7 +920,7 @@ static void MotorCmdDataInit()
         //     isALLone += chassis_motor_init_flag[i];  // 累加各个标志位的值
         // }
         // 若累加值为12，则六个电机均已收到反馈值，初始化完成
-        if ((isALLone == 0)) // || (init_time++ > 5000)) // 在等待一段时间后，也会直接进入就绪状态
+        if ((isALLone == 2)) // || (init_time++ > 5000)) // 在等待一段时间后，也会直接进入就绪状态
         {
             gimbal_cmd_send.motor_init_finish = 1;
             // chassis_cmd_send.motor_init_finish = 1;
@@ -866,10 +960,26 @@ static void MotorAngleLimit()
 /* 机器人核心控制任务,200Hz频率运行(必须高于视觉发送频率) */
 void RobotCMDTask()
 {
+    encode_angle[0] = enc_angles.angle_rad[0];
+    encode_angle[1] = enc_angles.angle_rad[1];
+    encode_angle[2] = enc_angles.angle_rad[2];
+
+    static uint8_t B_flag = 0;
     // BMI088Acquire(bmi088_test,&bmi088_data) ;
     // 从其他应用获取回传数据
     SubGetMessage(gimbal_feed_sub, (void *)&gimbal_fetch_data);
+
+    gimbal_fetch_data.feedback_arm_angle[2] = 0;//encode_angle[0];//这一行必须写在SubGetMessage后面 因为SubGetMessage这个动作是把gimbal.c里的 gimbal_feedback_data赋值到gimbal_fetch_data里
     // SubGetMessage(chassis_feed_sub, (void *)&chassis_fetch_data);
+
+    /* 快速失效: update_flag 只表示"自上次 CANCommGet 后收到过新包".
+     * daemon 判离线要 50 个 100Hz tick(约 500ms), 对握在手里的力反馈太慢,
+     * 所以另记一个 200Hz 的静默计数, 超过 FB_LINK_TIMEOUT 拍就撤力.
+     * 必须先读 flag 再 CANCommGet, 因为后者会把它清零. */
+    if (cmd_can_comm->update_flag)
+        slave_packet_age = 0;
+    else if (slave_packet_age < 0xFFFFu)
+        slave_packet_age++;
 
     slave_fetch_data = *(Slave_Upload_Data_s *)CANCommGet(cmd_can_comm); // 获取从控板反馈的数据
 
@@ -878,29 +988,51 @@ void RobotCMDTask()
     // 根据gimbal的反馈值计算云台和底盘正方向的夹角,不需要传参,通过static私有变量完成
     // CalcOffsetAngle();
 
-    CubicTrajectory_Update(&traj);
-
+    // CubicTrajectory_Update(&traj);
+    if (slave_fetch_data.gimbal_motor_init_finish == 1)
+    {
+        master_cmd_data.gimbal_cmd = 1;
+    }
+    else
+    {
+        master_cmd_data.gimbal_cmd = 0;
+    }
     // 根据遥控器左侧开关,确定当前使用的控制模式为遥控器调试还是键鼠
     if (switch_is_up(rc_data[TEMP].rc.switch_SB)) // 遥控器左侧开关状态为[上],键鼠和自定义控制器控制，添加上位机控制
     {
         // CustomControllerSet();
-        MouseKeySet();
-        AutoActionHandler(); // 处理自动动作状态机
+        // MouseKeySet();
+        // AutoActionHandler(); // 处理自动动作状态机
+        master_cmd_data.remote_B_state = 0;
+        B_flag = 1;
+        Slave_AutoActionHandler();
     }
-    else // 遥控器左侧开关状态为[下]或[中],均为遥控器控制
+    else if (switch_is_mid(rc_data[TEMP].rc.switch_SB)) // 遥控器左侧开关状态为[下]或[中],均为遥控器控制
     {
-        // RemoteControlSet();
-        if (switch_is_down(rc_data[TEMP].rc.switch_SC))
+        master_cmd_data.remote_B_state = 1;
+        if (B_flag == 1)
         {
-            gimbal_cmd_send.target_arm_angle[0] += 0.00002f * (float)rc_data[TEMP].rc.rocker_l1;
-            gimbal_cmd_send.target_arm_angle[1] += 0.00002f * (float)rc_data[TEMP].rc.rocker_r1;
+            master_cmd_data.target_gimbal_angle[1] = slave_fetch_data.feedback_gimbal_angle[1];
+            master_cmd_data.target_gimbal_angle[2] = slave_fetch_data.feedback_gimbal_angle[2];
         }
+        B_flag = 0;
+        RemoteControlSet();
     }
-
+    else if (switch_is_down(rc_data[TEMP].rc.switch_SB))
+    {
+        B_flag = 1;
+        master_cmd_data.remote_B_state = 2;
+        memcpy(&master_cmd_data.target_gimbal_angle[1], &gimbal_fetch_data, 3 * sizeof(float)); // 更新从控板的控制数据,只更新前两个角度和电机初始化标志位
+    }
     // ChassisEventHandler();
     //  if (robot_state != ROBOT_INIT)
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
     // GrabberControlSet();
+    ForceFeedbackSet((uint8_t)(switch_is_down(rc_data[TEMP].rc.switch_SB) &&
+                               CANCommIsOnline(cmd_can_comm) &&
+                               (slave_packet_age < FB_LINK_TIMEOUT) &&
+                               slave_fetch_data.feedback_torque_valid &&
+                               (robot_state == ROBOT_READY)));
 
     // 设置视觉发送数据,还需增加加速度和角速度数据
     // VisionSetFlag(chassis_fetch_data.enemy_color,chassis_fetch_data.bullet_speed)
@@ -908,31 +1040,20 @@ void RobotCMDTask()
     // 先暂时放这，后续放入遥控器处理逻辑中
     // HostControlSet();       // 处理上位机控制
 
-    MotorAngleLimit(); // 限幅目标角度
+    // MotorAngleLimit(); // 限幅目标角度
 
     // 推送消息,双板通信,视觉通信等
     PubPushMessage(gimbal_cmd_pub, (void *)&gimbal_cmd_send); // 发布云台机械臂控制消息
     // PubPushMessage(chassis_cmd_pub, (void *)&chassis_cmd_send);         // 发布底盘控制消息
 
-    // ui_data.pump_state = *pump_state; // 更新泵状态到UI数据
-    ui_data.user_state = user_state; // 更新用户状态到UI数据
-
-    //////////////////
-    // if (slave_fetch_data.feedback_8010_angle[1] && (gimbal_cmd_send.motor_init_finish == 0))
-    // {
-    //     gimbal_cmd_send.motor_init_finish = 1;
-    //     gimbal_cmd_send.target_arm_angle[1] = slave_fetch_data.feedback_8010_angle[1]; // 将从控板反馈的8010电机数据更新到gimbal_cmd_send
-    // }
-
     // 更新从控板的控制数据
-    memcpy(&master_cmd_data, &chassis_cmd_send, 9 * sizeof(float) + sizeof(chassis_mode_e));
     CANCommSend(cmd_can_comm, (uint8_t *)&master_cmd_data);
 
-    // 更新返回自定义控制器的数据
-    memcpy(img_data->RobotToController.data, gimbal_fetch_data.feedback_arm_angle, 12);
+    // 机械臂自动动作状态清0
+    master_cmd_data.slave_arm_auto_action_state = 0;
 
-    // memcpy(host_send_data.current_arm_angle, gimbal_fetch_data.feedback_arm_angle + 1, sizeof(host_send_data.current_arm_angle));
-    // HostSend();
+    // 更新返回自定义控制器的数据
+    // memcpy(img_data->RobotToController.data, gimbal_fetch_data.feedback_arm_angle, 12);
 }
 
 /**

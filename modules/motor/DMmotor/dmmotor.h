@@ -167,6 +167,14 @@ void DMMotorSMCSetIntegral(DMMotorInstance *motor,
                            float i_limit);
 
 /**
+ * @brief 设置滑模切换增益 Ks (台架调试用: Ks=Ki=0 即"纯重力补偿/自由拖动")
+ * @note  常规整定不要用这个, 一次给全的入口是 DMMotorSMCInit
+ * !      Ks=0 = 位置反馈完全断开, 手臂只被前馈托着, 只在受控台架实验里用
+ */
+void DMMotorSMCSetSwitchingGain(DMMotorInstance *motor,
+                                float Ks);
+
+/**
  * @brief 设置前馈力矩(如机械臂重力补偿), 单位 N*m
  * @note  每控制周期写一次. 停止/失能时DMMotorSMCControl会做SMCReset, 前馈自动清零, 不用手动清
  */

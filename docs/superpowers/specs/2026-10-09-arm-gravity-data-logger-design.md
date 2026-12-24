@@ -40,7 +40,7 @@ gravity_data/*.csv   →   后续 MATLAB 拟合
 
 **成功判据：**
 
-1. 插上 USB 后，电脑出现 COM 口，Python 脚本能持续收到**13 列**的 CSV 行。
+1. 插上 USB 后，电脑出现 COM 口，Python 脚本能持续收到**17 列**的 CSV 行。
 2. 采样约 100 Hz，数值物理上合理（手动掰关节，`q_actual` 跟着变）。
 3. **采集与 USB 发送绝不阻塞电机控制循环**；运行中拔线、开机不插线，都不许 HardFault。
 4. 构建保持 `-Werror` 干净通过。
@@ -52,7 +52,7 @@ gravity_data/*.csv   →   后续 MATLAB 拟合
 - 新增与电机型号无关的采集模块 `modules/data_logger/`。
 - 新增一个最低优先级的 FreeRTOS 采集任务。
 - 非阻塞 USB 发送：环形缓冲 + 发送完成回调 + 队满丢弃计数。
-- 13 列 CSV 行格式（与方案文档 §3 一致）。
+- 17 列 CSV 行格式（方案文档 §3 的 13 列 + 前馈/积分 4 列，见 §4）。
 - 主机端 Python 接收脚本。
 - USB 层的就绪判断与空指针保护（见 §6.1）。
 
@@ -97,9 +97,15 @@ gravity_data/*.csv   →   后续 MATLAB 拟合
 方案文档的另一版本提到 23 列格式；本设计采用随附文档的 **13 列**格式，因为多出来的列需要
 J4–J6 编码器关节和 MIT 增益，本工程都没有接线。
 
+> **后续增补（重力补偿落地后）：** 13 列里没有任何一列能反映控制器**内部**在出多大力，
+> 于是无法自证重力前馈是否真的生效 —— 前馈接上前后 `tau_fb` 是同一个值（重力总得有人扛，
+> 只是从积分项换成了前馈）。为此在 `tau*_fb` 之后插入 4 列：`tau2_ff`、`tau3_ff`
+> （前馈指令）、`i2_term`、`i3_term`（SMC 积分项），共 **17 列**。方案文档的 23 列格式
+> 仍未采用，理由同上。
+
 ## 4. 数据格式
 
-每行 13 列，`\r\n` 结尾：
+每行 17 列，`\r\n` 结尾：
 
 | # | 列名 | 含义 | 单位 | 本工程取值 |
 |---|---|---|---|---|
@@ -111,11 +117,39 @@ J4–J6 编码器关节和 MIT 增益，本工程都没有接线。
 | 6 | `dq3_actual` | J3 实际速度 | rad/s | `arm_04_test->measure.speed` |
 | 7 | `tau2_fb` | J2 反馈力矩 | N·m | `arm_4310_test->measure.torque` |
 | 8 | `tau3_fb` | J3 反馈力矩 | N·m | `arm_04_test->measure.torque` |
-| 9 | `q2_des` | J2 目标角度 | rad | `arm_4310_test->smc.angle_ref` |
-| 10 | `q3_des` | J3 目标角度 | rad | `arm_04_test->smc.angle_ref` |
-| 11 | `dq2_des` | J2 目标速度 | rad/s | `arm_4310_test->smc.speed_ref` |
-| 12 | `dq3_des` | J3 目标速度 | rad/s | `arm_04_test->smc.speed_ref` |
-| 13 | `stable` | 是否静止 | — | 恒为 0（§2） |
+| 9 | `tau2_ff` | J2 重力前馈指令 | N·m | `arm_4310_test->smc.ff_torque` |
+| 10 | `tau3_ff` | J3 重力前馈指令 | N·m | `arm_04_test->smc.ff_torque` |
+| 11 | `i2_term` | J2 SMC 积分项累加值 | N·m | `arm_4310_test->smc.i_term` |
+| 12 | `i3_term` | J3 SMC 积分项累加值 | N·m | `arm_04_test->smc.i_term` |
+| 13 | `q2_des` | J2 目标角度 | rad | `arm_4310_test->smc.angle_ref` |
+| 14 | `q3_des` | J3 目标角度 | rad | `arm_04_test->smc.angle_ref` |
+| 15 | `dq2_des` | J2 目标速度 | rad/s | `arm_4310_test->smc.speed_ref` |
+| 16 | `dq3_des` | J3 目标速度 | rad/s | `arm_04_test->smc.speed_ref` |
+| 17 | `stable` | 是否静止 | — | 恒为 0（§2） |
+
+### 4.0 第 9–12 列（诊断量）为什么存在
+
+前 8 列只有**电机反馈**，看不到控制器内部在算什么。而重力前馈这一项有个性质：它接上之后
+`tau_fb` **不会变**——重力矩总得有人扛，接上前是积分项扛，接上后是前馈扛，电机反馈的力矩
+是同一个值。所以「前馈到底有没有在出力」光靠 `tau_fb` 是分不出来的，模型对错也自证不了。
+
+第 9–12 列补上这个缺口：
+
+- `tau*_ff` 是 `SMCSetFeedforward` 写进去的**原始请求值**，不含 `smc.c` 内部那次按
+  `torque_limit` 的限幅——所以它如实反映模型输出，**包括模型写错时的越界值**（那正是要看的）。
+  与同拍的 `tau*_fb` 相减即「模型预测 − 实测载荷」的残差。
+- `i*_term` 是积分项**累加值**（已按 `i_limit` 限幅，见 [smc.c:203](../../../modules/algorithm/smc.c#L203)）。
+  它贴在 `±i_limit` 上就是积分饱和，说明静态重力矩超过了积分能力 —— 这正是 §9.3「缓慢下沉」
+  的判据。前馈接上后它应当退回线性区。
+
+**坐标系一致性：** 四列与 `tau*_fb` 同源（都取自 `motor->smc` 或 `motor->measure`），
+因此同坐标系、可直接相减。台架模式（`Ks=Ki=0`）下 `Ki=0` 使 `i*_term` 恒为 0 —— 那是如实
+反映，不是没采到。
+
+**顺带修不掉的一个残留：** 这四列由电机任务（1 kHz）写、采集任务（100 Hz）读，是跨任务
+无锁读。32 位对齐浮点在 Cortex-M4 上单指令完成，不会读到半个数；与既有的
+`smc.angle_ref` / `smc.speed_ref` 读法完全一致。值可能陈旧至上一次控制周期，但两条任务
+本来就不同步，这点滞后不影响判读。
 
 > **注（实现期实测，2026-10-09）：本工程的 HAL 时基是坏的，`HAL_GetTick()` 恒返回 0。**
 > `Src/stm32f4xx_hal_timebase_tim.c` 把 HAL 时基改成 TIM14 并开了 `TIM8_TRG_COM_TIM14_IRQn`，
@@ -145,11 +179,16 @@ J4–J6 编码器关节和 MIT 增益，本工程都没有接线。
 
 ### 4.2 行宽
 
-最坏情况：`timestamp_us` 10 位 + `pose_id` 5 位 + 10 个宽浮点（如 `-12.570000`，10 字符）
-+ 12 个逗号 + `stable` 1 位 + `\r\n` 2 字符 ≈ **130 字节**。
+最坏情况：`timestamp_us` 10 位 + `pose_id` 5 位 + 14 个宽浮点（如 `-12.570000`，10 字符）
++ 16 个逗号 + `stable` 3 位 + `\r\n` 2 字符 = **176 字节**
+（实测渲染：14 个浮点全取 `-12.570000` 得 174 字节，与手算一致）。
 
-因此行缓冲取 **160 字节**（方案文档写 256，在整个环上会白扔约 0.8 KB）。若 `snprintf`
-返回 `>= 160`（说明实际超了），该条记录**丢弃并计数**，绝不发送被截断的行。
+因此行缓冲取 **192 字节**（原为 160，加 4 列后放不下）。若 `snprintf` 返回 `>= 192`
+（说明实际超了），该条记录**丢弃并计数**，绝不发送被截断的行。
+
+> **`10 字符/浮点`是量程估算，不是 `%.6f` 的数学上界。** 本工程角度、力矩都在 ±18 以内，
+> 10 字符（含符号与小数点）覆盖得住；反馈若变成 NaN 或失控的大数会超出该估算 ——
+> 那种情况由上面的截断检查兜底，不会发出发行数不对的残缺行。
 
 ## 5. 架构
 
@@ -265,7 +304,7 @@ uint8_t USBTransmit(uint8_t *buffer, uint16_t len)
 
 #include <stdint.h>
 
-/* 一条采样记录。字段与 CSV 的 13 列一一对应, 单位见设计文档 §4 */
+/* 一条采样记录。字段与 CSV 的 17 列一一对应, 单位见设计文档 §4 */
 typedef struct
 {
     uint32_t timestamp_us;
@@ -279,6 +318,15 @@ typedef struct
 
     float tau2_fb;
     float tau3_fb;
+
+    /* 前馈指令 = 重力模型的输出(smc.ff_torque)。与 tau_fb 相减即模型残差,
+     * 是本功能唯一的自证量: 前馈生效前后 tau_fb 是同一个值 */
+    float tau2_ff;
+    float tau3_ff;
+
+    /* 积分项累加值(smc.i_term, 已按 i_limit 限幅)。贴在 ±i_limit 上即积分饱和 */
+    float i2_term;
+    float i3_term;
 
     float q2_des;
     float q3_des;
@@ -462,6 +510,13 @@ void GimbalDataLogTask(void)
     s.q3_des     = arm_04_test->smc.angle_ref;
     s.dq3_des    = arm_04_test->smc.speed_ref;
 
+    /* 前馈指令与积分项(见 §4.0)。取自 motor->smc, 与上面同坐标系,
+     * 可直接与 tau*_fb 相减 */
+    s.tau2_ff = arm_4310_test->smc.ff_torque;
+    s.tau3_ff = arm_04_test->smc.ff_torque;
+    s.i2_term = arm_4310_test->smc.i_term;
+    s.i3_term = arm_04_test->smc.i_term;
+
     s.stable = 0;   /* 第一阶段不做静止判定, 见设计文档 §2 */
 
     DataLogger_Push(&s);
@@ -500,7 +555,7 @@ __attribute__((noreturn)) void StartDATALOGTASK(void const *argument)
 **栈 2048 B = 512 字（不是 4096 B，也不是设计初稿写的 1024 B）**：`osThreadDef` 的末参单位是
 **字**不是字节，它被原样传给 `xTaskCreate` 的 `usStackDepth`（`task.h:275`），中间不除以
 `sizeof(StackType_t)` —— 所以 512 字 = 2048 B，写 1024 会变成 4096 B 直接撑爆堆。给到 2 KB 是因为
-每个周期要格式化 10 个浮点，newlib 的浮点 printf 栈开销不小；且本工程没开
+每个周期要格式化 14 个浮点，newlib 的浮点 printf 栈开销不小；且本工程没开
 `configCHECK_FOR_STACK_OVERFLOW`，栈溢出不会报错、只会静默踩内存。
 
 **顺序安全性：** `defaultTask`（Normal）在让出前会先跑完 `MX_USB_DEVICE_Init()`；
@@ -528,9 +583,9 @@ LDFLAGS = $(MCU) -specs=nano.specs -u _printf_float -T$(LDSCRIPT) ...
 
 - `argparse`：`--port`（必填）、`--baud`（默认 115200）、`--outdir`（默认 `gravity_data`）、
   `--duration`（可选，秒；缺省则跑到 Ctrl+C）。
-- 保留 13 列 `FIELDNAMES` 与 `utf-8-sig` 编码（Excel 友好）。
+- 保留 17 列 `FIELDNAMES` 与 `utf-8-sig` 编码（Excel 友好）。
 - 跳过 `timestamp_us,` 开头的行（C 端表头）与空行，计入 `lines_skipped`。
-- 字段数不等于 13 的行：打印并计入 `bad_lines`，**不写文件**。
+- 字段数不等于 17 的行：打印并计入 `bad_lines`，**不写文件**。
 - 每 10 行 `flush()` 一次（保留方案文档的做法，断电最多丢 10 行）。
 - 退出时打印汇总：`rows_written` / `lines_skipped`（表头与空行）/ `bad_lines`（列数不对）
   / 平均速率（Hz）。
@@ -542,7 +597,7 @@ LDFLAGS = $(MCU) -specs=nano.specs -u _printf_float -T$(LDSCRIPT) ...
 **问题：** [Makefile:315](../../../Makefile#L315) 用了 `-specs=nano.specs`，但**没有**
 `-u _printf_float`。newlib-nano 的浮点 printf 是空壳，`%f` **什么都不输出**。
 方案文档的 `snprintf(... "%.6f" ...)` 会产生浮点列全空的行；Python 的 `split(",")`
-仍然得到 13 个字段（空字符串），所以**静默失败**，只有到 MATLAB 里才会暴露。
+仍然得到 17 个字段（空字符串），所以**静默失败**，只有到 MATLAB 里才会暴露。
 
 **代价：** 链接进浮点 printf 支持，flash 增加约 1.5–3 KB。当前占用 1 MB 的 6.68%，
 余量充足。CPU 上每行 10 个 `%f` 约 0.3–0.8 ms，发生在**最低优先级**任务上，
@@ -610,14 +665,14 @@ nm build/data_logger.o | grep DataLogger
 
 所以**不需要**降栈。运行时若堆真的不够，表现是 `xTaskCreate` **静默失败** —— `osThreadCreate`
 返回 `NULL`，任务压根不启动，既不报错也不崩，症状就是"电脑上一行数据都收不到"。
-反过来说，"台架能收到 13 列数据"本身就是堆够用的充分证据。
+反过来说，"台架能收到 17 列数据"本身就是堆够用的充分证据。
 
 ### 8.4 链路验证（台架）
 
 1. 把 J4/J5/J6 固定在**同一姿态**。
 2. 插 USB，在设备管理器确认出现 COM 口。
 3. `py tools/record_data.py --port COMx`
-4. 检查：持续收到数据、**每行 13 列**、速率约 100 Hz。
+4. 检查：持续收到数据、**每行 17 列**、速率约 100 Hz。
 5. **数值合理性：** 手动缓慢掰动 J2 或 J3，确认对应的 `q_actual` 跟着变化，
    且 `q_actual` 与 `q_des` 在稳定后接近。
 6. 停止采集，抽查时间戳单调递增、速度在静止时接近 0。

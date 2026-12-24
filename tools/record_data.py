@@ -1,4 +1,4 @@
-"""接收 C 板经 USB CDC 发来的 13 列 CSV 数据并保存.
+"""接收 C 板经 USB CDC 发来的 17 列 CSV 数据并保存.
 
 用法:
     py -3 -m pip install pyserial          # 首次
@@ -20,6 +20,8 @@ FIELDNAMES = [
     "q2_actual", "q3_actual",
     "dq2_actual", "dq3_actual",
     "tau2_fb", "tau3_fb",
+    "tau2_ff", "tau3_ff",
+    "i2_term", "i3_term",
     "q2_des", "q3_des",
     "dq2_des", "dq3_des",
     "stable",
@@ -63,26 +65,32 @@ def capture(port, baudrate, outdir, duration):
     outdir.mkdir(parents=True, exist_ok=True)
     output_path = outdir / ("gravity_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".csv")
 
-    stats = {"rows": 0, "skipped": 0, "bad": 0, "path": str(output_path.resolve())}
+    stats = {
+        "rows": 0, "skipped": 0, "bad": 0,
+        "path": str(output_path.resolve()),
+        "elapsed": 0.0, "rate": 0.0,
+    }
 
     print(f"端口：{port}")
     print(f"输出文件：{stats['path']}")
     print("按 Ctrl+C 停止采集")
 
     error = None
-    started = time.monotonic()
+    started = time.monotonic()       # 兜底: 端口都没打开成功时, 报告里还有个耗时
+    capture_started = None           # 采集窗口起点 —— settle 之后才记
     try:
         with serial.Serial(port, baudrate, timeout=1) as ser, \
                 output_path.open("w", newline="", encoding="utf-8-sig") as f:
-            time.sleep(1.0)          # 等 CDC 稳定
+            time.sleep(1.0)          # 等 CDC 稳定: 这段不算进 --duration
             ser.reset_input_buffer()
+            capture_started = time.monotonic()
 
             writer = csv.writer(f)
             writer.writerow(FIELDNAMES)
             f.flush()
 
             while True:
-                if duration is not None and (time.monotonic() - started) >= duration:
+                if duration is not None and (time.monotonic() - capture_started) >= duration:
                     print(f"\n到达 --duration {duration}s, 停止采集")
                     break
 
@@ -111,8 +119,11 @@ def capture(port, baudrate, outdir, duration):
         print(f"串口或文件错误：{exc}")
         error = exc
 
-    elapsed = time.monotonic() - started
+    # 只覆盖采集窗口: 把 settle sleep 算进来会把速率低估约 10%
+    elapsed = time.monotonic() - (capture_started if capture_started is not None else started)
     rate = stats["rows"] / elapsed if elapsed > 0 else 0.0
+    stats["elapsed"] = elapsed
+    stats["rate"] = rate
     print(
         f"\n写入 {stats['rows']} 行 | 跳过 {stats['skipped']}（表头/空行）"
         f" | 异常 {stats['bad']} | 用时 {elapsed:.1f}s | 平均 {rate:.1f} Hz"

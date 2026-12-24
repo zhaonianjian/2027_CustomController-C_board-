@@ -273,6 +273,11 @@ void RefereeSend(uint8_t *send, uint16_t tx_len)
 void ImgTransSendControllerData()
 {
 	static ImgTrans_Send_t imgtrans_send_data;
+
+	if (ImgTrans_usart_instance == NULL)
+	{
+		return; /* 图传链路未初始化(USART1 已改作编码器接收) */
+	}
 	static uint8_t data_seq = 0; // 数据包序列号,每发送一包数据加1
 
 	uint16_t CMD_ID = 0x0302;
@@ -302,6 +307,11 @@ void ImgTransSendControllerData()
 void ImgTransSendRobotData()
 {
 	static ImgTrans_Send_t imgtrans_send_data;
+
+	if (ImgTrans_usart_instance == NULL)
+	{
+		return; /* 图传链路未初始化(USART1 已改作编码器接收) */
+	}
 	static uint8_t data_seq = 0; // 数据包序列号,每发送一包数据加1
 	
 	uint16_t CMD_ID = 0x0309;
