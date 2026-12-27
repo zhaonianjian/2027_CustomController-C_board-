@@ -220,7 +220,7 @@ typedef struct
 
 typedef struct
 {
-    float feedback_arm_angle[8];
+    float feedback_arm_angle[4]; // 机械臂电机角度反馈,单位rad
     // uint32_t ecd;
     Gimbal_state_e gimbal_state;
     uint8_t motor_blocked;

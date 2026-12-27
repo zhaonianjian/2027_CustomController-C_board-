@@ -141,6 +141,7 @@ modules/ist8310/ist8310.c \
 modules/master_machine/master_process.c \
 modules/master_machine/seasky_protocol.c \
 modules/master_machine/host_communication.c \
+modules/master_machine/custom_client.c \
 modules/motor/DJImotor/dji_motor.c \
 modules/motor/HTmotor/HT04.c \
 modules/motor/LKmotor/LKmotor.c \

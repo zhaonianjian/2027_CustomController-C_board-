@@ -14,7 +14,6 @@
 #include "user_lib.h"
 #include "custom_controller.h"
 #include "pump.h"
-#include "can_comm.h"
 #include "auto_action.h"
 #include "rm_referee.h"
 #include "referee_task.h"
@@ -25,6 +24,8 @@
 // bsp
 #include "bsp_dwt.h"
 #include "bsp_log.h"
+#include "bsp_usb.h"
+#include "custom_client.h"
 
 // 私有宏,自动将编码器转换成角度值
 #define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_ECD * ECD_ANGLE_COEF_DJI) // 对齐时的角度,0-360
@@ -62,10 +63,9 @@ static Shoot_Ctrl_Cmd_s shoot_cmd_send;      // 传递给发射的控制信息
 static Shoot_Upload_Data_s shoot_fetch_data; // 从发射获取的反馈信息
 
 /* 主从控板通信 */
-static CANCommInstance *cmd_can_comm;        // 双板can通信实例
 static Master_Cmd_Data_s master_cmd_data;    // 主控板发送给从控板的数据
 static Slave_Upload_Data_s slave_fetch_data; // 从控板发送给主控板的数据
-static uint16_t slave_packet_age;            // 距上次收到从板新包的周期数(200Hz)
+static uint16_t usb_packet_age;              // 距上次收到从板新包的周期数(200Hz)
 
 /* 图传链路和裁判系统数据 */
 static ImgTrans_info_t *img_data;          // 图传链路数据,包含键鼠数据和自定义控制器数据
@@ -89,7 +89,8 @@ static uint8_t user_state; // 用户状态,按位赋值
 /* 私有函数声明 */
 static void MouseKeySet();
 
-static float encode_angle[3];
+static CustomClient_TxData_s custom_client_tx_data;
+static CustomClient_RxData_s custom_client_rx_data;
 
 /* ===================== 力反馈 ===================== */
 #define FB_ENABLE 1
@@ -181,10 +182,9 @@ void RobotCMDInit()
 {
     rc_data = RemoteControlInit(&huart3); // 修改为对应串口,注意如果是自研板dbus协议串口需选用添加了反相器的那个
 
-    host_recv_data = HostInit(&host_send_data); // 上位机通信，使用USB通信
-
     /* USART1(4pin UART2) 改为接收 MT6701 编码器角度, 图传链路停用 */
     EncoderRecvUartInit(&huart1);
+    CustomClient_Init(); // 初始化自定义客户端通信模块,使用USB通信
 
     img_data = &img_data_stub;           /* 图传/键鼠数据恒为 0, 键鼠分支不会触发 */
     auto_motion = AutoActionInit(&traj); // 自动动作初始化
@@ -193,19 +193,6 @@ void RobotCMDInit()
 
     gimbal_cmd_pub = PubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
     gimbal_feed_sub = SubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
-
-    CANComm_Init_Config_s comm_conf = {
-        .can_config = {
-            .can_handle = &hcan1, // 后面改成can2
-            .tx_id = 0x312,
-            .rx_id = 0x311,
-            .IDE = CAN_ID_STD,
-        },
-        .recv_data_len = sizeof(Slave_Upload_Data_s), // 接收数据长度
-        .send_data_len = sizeof(Master_Cmd_Data_s),   // 发送数据长度
-        .daemon_count = 50,
-    };
-    cmd_can_comm = CANCommInit(&comm_conf);
 
     // 清空,防止有残余
     memset(&gimbal_cmd_send, 0, sizeof(gimbal_cmd_send));
@@ -635,7 +622,7 @@ static void EmergencyHandler()
         /* 如果有XXX_MODE_STOP，则将电机目标值更新为电机当前反馈值 */
         if (gimbal_cmd_send.gimbal_mode == GIMBAL_MODE_STOP)
         {
-            memcpy(gimbal_cmd_send.target_arm_angle, gimbal_fetch_data.feedback_arm_angle, sizeof(gimbal_cmd_send.target_arm_angle));
+            //memcpy(gimbal_cmd_send.target_arm_angle, gimbal_fetch_data.feedback_arm_angle, 32);
             // if (user_state & 0b00100)
             // {
             //     img_data->key_count[SINGLE][9]++;
@@ -955,82 +942,61 @@ static void MotorAngleLimit()
 /* 机器人核心控制任务,200Hz频率运行(必须高于视觉发送频率) */
 void RobotCMDTask()
 {
-    encode_angle[0] = enc_angles.angle_rad[0];
-    encode_angle[1] = enc_angles.angle_rad[1];
-    encode_angle[2] = enc_angles.angle_rad[2];
+    custom_client_tx_data.target_arm_angle[4] = enc_angles.angle_rad[0];
+    custom_client_tx_data.target_arm_angle[5] = enc_angles.angle_rad[1];
+    custom_client_tx_data.target_arm_angle[6] = enc_angles.angle_rad[2];
 
-    static uint8_t B_flag = 0;
+    uint8_t usb_rx_new = CustomClient_GetRxData(&custom_client_rx_data);
+
+    /* USB 收到的数据同步到 slave_fetch_data, 下游逻辑(力反馈/初始化判断)保持原样 */
+    memcpy(slave_fetch_data.feedback_gimbal_torque,
+           custom_client_rx_data.feedback_gimbal_torque,
+           sizeof(custom_client_rx_data.feedback_gimbal_torque));
 
     // 从其他应用获取回传数据
     SubGetMessage(gimbal_feed_sub, (void *)&gimbal_fetch_data);
 
-    gimbal_fetch_data.feedback_arm_angle[2] = 0; // encode_angle[0];这一行必须写在SubGetMessage后面 因为SubGetMessage这个动作是把gimbal.c里的 gimbal_feedback_data赋值到gimbal_fetch_data里
-
-    /* 快速失效: update_flag 只表示"自上次 CANCommGet 后收到过新包".
+    /* 快速失效: 以"USB 是否收到新帧"作为链路心跳.
      * daemon 判离线要 50 个 100Hz tick(约 500ms), 对握在手里的力反馈太慢,
-     * 所以另记一个 200Hz 的静默计数, 超过 FB_LINK_TIMEOUT 拍就撤力.
-     * 必须先读 flag 再 CANCommGet, 因为后者会把它清零. */
-    if (cmd_can_comm->update_flag)
-        slave_packet_age = 0;
-    else if (slave_packet_age < 0xFFFFu)
-        slave_packet_age++;
-
-    slave_fetch_data = *(Slave_Upload_Data_s *)CANCommGet(cmd_can_comm); // 获取从控板反馈的数据
+     * 所以另记一个 200Hz 的静默计数, 超过 FB_LINK_TIMEOUT 拍就撤力. */
+    if (usb_rx_new)
+        usb_packet_age = 0;
+    else if (usb_packet_age < 0xFFFFu)
+        usb_packet_age++;
 
     MotorCmdDataInit(); // 电机控制数据初始化,等待电机反馈值
 
-    if (slave_fetch_data.gimbal_motor_init_finish == 1)
+    if (custom_client_rx_data.gimbal_motor_init_finish == 1)
     {
-        master_cmd_data.gimbal_cmd = 1;
+        custom_client_tx_data.gimbal_cmd = 1;
     }
     else
     {
-        master_cmd_data.gimbal_cmd = 0;
+        custom_client_tx_data.gimbal_cmd = 0;
     }
-    // 根据遥控器左侧开关,确定当前使用的控制模式为遥控器调试还是键鼠
-    if (switch_is_up(rc_data[TEMP].rc.switch_SB)) // 遥控器左侧开关状态为[上],键鼠和自定义控制器控制，添加上位机控制
+
+    // 根据反馈值（aution_or_manual） 自动动作还是自定义控制器 1 = 自动动作, 0 = 自定义控制器控制
+    if (!custom_client_rx_data.aution_or_manual) //
     {
-        master_cmd_data.remote_B_state = 0;
-        B_flag = 1;
-        Slave_AutoActionHandler();
-    }
-    else if (switch_is_mid(rc_data[TEMP].rc.switch_SB)) // 遥控器左侧开关状态为[下]或[中],均为遥控器控制
-    {
-        master_cmd_data.remote_B_state = 1;
-        if (B_flag == 1)
-        {
-            master_cmd_data.target_gimbal_angle[1] = slave_fetch_data.feedback_gimbal_angle[1];
-            master_cmd_data.target_gimbal_angle[2] = slave_fetch_data.feedback_gimbal_angle[2];
-        }
-        B_flag = 0;
-        RemoteControlSet();
-    }
-    else if (switch_is_down(rc_data[TEMP].rc.switch_SB))
-    {
-        B_flag = 1;
-        master_cmd_data.remote_B_state = 2;
-        memcpy(&master_cmd_data.target_gimbal_angle[1], &gimbal_fetch_data, 3 * sizeof(float)); // 更新从控板的控制数据,只更新前两个角度和电机初始化标志位
+        custom_client_tx_data.target_arm_angle[0] = gimbal_fetch_data.feedback_arm_angle[0];
+        custom_client_tx_data.target_arm_angle[1] = gimbal_fetch_data.feedback_arm_angle[1];
+        custom_client_tx_data.target_arm_angle[2] = gimbal_fetch_data.feedback_arm_angle[2];
+        custom_client_tx_data.target_arm_angle[3] = gimbal_fetch_data.feedback_arm_angle[3];
+        memcpy(&custom_client_tx_data.target_arm_angle[0], &gimbal_fetch_data.feedback_arm_angle[0], 4 * sizeof(float));
     }
 
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
-
     ForceFeedbackSet((uint8_t)(switch_is_down(rc_data[TEMP].rc.switch_SB) &&
-                               CANCommIsOnline(cmd_can_comm) &&
-                               (slave_packet_age < FB_LINK_TIMEOUT) &&
-                               slave_fetch_data.feedback_torque_valid &&
+                               USBIsReady() &&
+                               (usb_packet_age < FB_LINK_TIMEOUT) &&
+                               custom_client_rx_data.feedback_torque_valid &&
                                (robot_state == ROBOT_READY)));
-
-    // MotorAngleLimit(); // 限幅目标角度
 
     // 推送消息,双板通信,视觉通信等
     PubPushMessage(gimbal_cmd_pub, (void *)&gimbal_cmd_send); // 发布云台机械臂控制消息
-    // PubPushMessage(chassis_cmd_pub, (void *)&chassis_cmd_send);         // 发布底盘控制消息
 
-    // 更新从控板的控制数据
-    CANCommSend(cmd_can_comm, (uint8_t *)&master_cmd_data);
-
-    // 机械臂自动动作状态清0
-    master_cmd_data.slave_arm_auto_action_state = 0;
+    // 通过 USB 发送控制数据给客户端 (target_arm_angle 已在任务开头写入)
+    CustomClient_Send(&custom_client_tx_data);
 }
 
 /**
