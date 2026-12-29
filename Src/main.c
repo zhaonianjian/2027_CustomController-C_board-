@@ -87,7 +87,7 @@ int main(void)
   /* MCU Configuration--------------------------------------------------------*/
 
   /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
-  HAL_Init(); // 黑rx 蓝tx 紫gnd 白5v
+s_k3_click_cnt  HAL_Init(); // 黑rx 蓝tx 紫gnd 白5v
 
   /* USER CODE BEGIN Init */
 

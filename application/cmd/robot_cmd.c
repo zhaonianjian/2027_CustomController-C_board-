@@ -19,6 +19,7 @@
 #include "referee_task.h"
 #include "encoder_recv_uart.h"
 #include "encoder_recv.h"
+#include "key_board.h"
 #include "kinematics.h"
 #include "trajectory_planning.h"
 // bsp
@@ -70,8 +71,7 @@ static uint16_t usb_packet_age;              // 距上次收到从板新包的�
 /* 图传链路和裁判系统数据 */
 static ImgTrans_info_t *img_data;          // 图传链路数据,包含键鼠数据和自定义控制器数据
 static ImgTrans_info_t img_data_stub;      // 图传停用后的全零占位,保证键鼠分支安全访问
-static referee_info_t *referee_data;       // 用于获取裁判系统的数据
-static Referee_Interactive_info_t ui_data; // UI数据，将底盘中的数据传入此结构体的对应变量中，UI会自动检测是否变化，对应显示UI
+static KeyBoardData_t key_board_data;      // 按键板最新一帧数据(USART6 接收)
 
 /* 状态&标志位 */
 static Robot_Status_e robot_state;        // 机器人整体状态
@@ -189,7 +189,8 @@ void RobotCMDInit()
     img_data = &img_data_stub;           /* 图传/键鼠数据恒为 0, 键鼠分支不会触发 */
     auto_motion = AutoActionInit(&traj); // 自动动作初始化
 
-    referee_data = UITaskInit(&huart6, &ui_data); // 裁判系统初始化,会同时初始化UI
+    /* USART6(PG9 RX) 改接按键板 key_board, 裁判系统 UI 串口停用 */
+    KeyBoard_Init(&huart6);
 
     gimbal_cmd_pub = PubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
     gimbal_feed_sub = SubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
@@ -947,6 +948,8 @@ void RobotCMDTask()
     custom_client_tx_data.target_arm_angle[6] = enc_angles.angle_rad[2];
 
     uint8_t usb_rx_new = CustomClient_GetRxData(&custom_client_rx_data);
+
+    (void)KeyBoard_GetData(&key_board_data); /* 按键板新帧存到 key_board_data, 供控制逻辑读取 */
 
     /* USB 收到的数据同步到 slave_fetch_data, 下游逻辑(力反馈/初始化判断)保持原样 */
     memcpy(slave_fetch_data.feedback_gimbal_torque,

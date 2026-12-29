@@ -131,6 +131,7 @@ modules/algorithm/smc.c \
 modules/algorithm/gravity_comp.c \
 modules/board_comm/encoder_recv.c \
 modules/board_comm/encoder_recv_uart.c \
+modules/board_comm/key_board.c \
 modules/bluetooth/HC05.c \
 modules/BMI088/bmi088.c \
 modules/data_logger/data_logger.c \

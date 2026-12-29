@@ -49,6 +49,12 @@ referee_info_t *UITaskInit(UART_HandleTypeDef *referee_usart_handle, Referee_Int
 
 void UITask()
 {
+    /* 裁判系统串口未初始化 (huart6 已改接按键板) 时直接返回, 避免空指针解引用 */
+    if (referee_recv_info == NULL)
+    {
+        return;
+    }
+
     //RobotModeTest(Interactive_data); // 测试用函数，实现模式自动变化,用于检查该任务和裁判系统是否连接正常
     MyUIRefresh(referee_recv_info, Interactive_data);
 
